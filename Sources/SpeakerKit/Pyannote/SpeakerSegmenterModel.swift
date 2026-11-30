@@ -118,10 +118,17 @@ public class SpeakerSegmenterModel: @unchecked Sendable {
 
     // MARK: - Prediction
 
+    /// Splits `audioArray` into chunks, runs the segmenter on them, and yields one output per chunk to `outputContinuation`.
+    ///
+    /// - Parameter inFlightLimit: Optional bound on how many outputs exist at once. When set, a worker takes a slot
+    ///   before running each chunk, and whoever consumes `outputContinuation` must `release()` that slot once it is
+    ///   done with the output. Without it, outputs can pile up in the stream when the consumer is slower than the
+    ///   segmenter, and each one holds the chunk audio and the model outputs.
     public func predict(
         audioArray: [Float],
         outputContinuation: AsyncStream<SpeakerSegmenterOutput>.Continuation,
-        windowPadding: Int = 0
+        windowPadding: Int = 0,
+        inFlightLimit: AsyncSemaphore? = nil
     ) async throws {
         defer { outputContinuation.finish() }
 
@@ -169,6 +176,7 @@ public class SpeakerSegmenterModel: @unchecked Sendable {
             for workerID in 0..<workerCount {
                 taskGroup.addTask { [model] in
                     for await chunk in chunkStream {
+                        guard await inFlightLimit?.acquire() ?? true else { break }
                         guard !Task.isCancelled else { break }
                         Logging.debug("[SpeakerSegmenter][\(workerID)] inferring chunk \(chunk.index) count: \(chunk.waveform.count)")
 

@@ -157,3 +157,79 @@ public actor EarlyStopActor {
         return shouldStop.removeValue(forKey: uuid)
     }
 }
+
+// MARK: - Async Semaphore
+
+/// A counting semaphore for Swift concurrency.
+///
+/// `acquire()` suspends the calling task, without blocking a thread, until one of
+/// the semaphore's slots is free. Waiters are served in the order they arrived.
+/// A task that is cancelled while waiting gets `false` back and takes no slot, so
+/// cancelling a pipeline that uses the semaphore never leaves a task stuck on it.
+public final class AsyncSemaphore: Sendable {
+    private struct Waiter: Sendable {
+        let id: UInt64
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    private struct State: Sendable {
+        var availableSlots: Int
+        var waiters: [Waiter] = []
+        var nextWaiterID: UInt64 = 0
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
+
+    /// - Parameter slots: How many holders the semaphore allows at once. Values below 1 are treated as 1.
+    public init(slots: Int) {
+        state = OSAllocatedUnfairLock(initialState: State(availableSlots: max(1, slots)))
+    }
+
+    /// Waits until a slot is free and takes it.
+    ///
+    /// - Returns: `true` when the caller now holds a slot and must hand it back with `release()`,
+    ///   or `false` if the task was cancelled before it got one.
+    public func acquire() async -> Bool {
+        let id = state.withLock { state -> UInt64 in
+            state.nextWaiterID &+= 1
+            return state.nextWaiterID
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                // Cancellation is checked under the same lock that `onCancel` takes, so a cancel either
+                // lands here first or finds this waiter in the queue. It is never missed.
+                let immediateResult: Bool? = state.withLock { state in
+                    if Task.isCancelled { return false }
+                    if state.availableSlots > 0 {
+                        state.availableSlots -= 1
+                        return true
+                    }
+                    state.waiters.append(Waiter(id: id, continuation: continuation))
+                    return nil
+                }
+                if let immediateResult {
+                    continuation.resume(returning: immediateResult)
+                }
+            }
+        } onCancel: {
+            let waiter = state.withLock { state -> Waiter? in
+                guard let index = state.waiters.firstIndex(where: { $0.id == id }) else { return nil }
+                return state.waiters.remove(at: index)
+            }
+            waiter?.continuation.resume(returning: false)
+        }
+    }
+
+    /// Hands back a slot taken by a successful `acquire()`. If tasks are waiting,
+    /// the one that has waited longest gets the slot.
+    public func release() {
+        let waiter = state.withLock { state -> Waiter? in
+            guard !state.waiters.isEmpty else {
+                state.availableSlots += 1
+                return nil
+            }
+            return state.waiters.removeFirst()
+        }
+        waiter?.continuation.resume(returning: true)
+    }
+}
