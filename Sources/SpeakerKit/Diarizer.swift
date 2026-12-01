@@ -39,3 +39,29 @@ public protocol Diarizer: Sendable {
         progressCallback: (@Sendable (Progress) -> Void)?
     ) async throws -> DiarizationResult
 }
+
+/// A diarizer that can take its audio a piece at a time instead of as one array,
+/// so the caller never has to hold the whole recording.
+@available(macOS 13, iOS 16, watchOS 10, visionOS 1, *)
+public protocol StreamingDiarizer: Diarizer {
+    /// Perform speaker diarization on audio handed over in order.
+    ///
+    /// The result is the one `diarize(audioArray:options:progressCallback:)`
+    /// returns for the same samples.
+    ///
+    /// - Parameters:
+    ///   - expectedSampleCount: About how many samples the audio has. It sizes
+    ///     progress and worker counts only; the audio ends where `nextSamples` says.
+    ///   - nextSamples: Returns the next 16 kHz mono samples, any number at a time,
+    ///     and `nil` once the audio has ended. Called by one task at a time.
+    ///   - options: Optional diarization configuration options. Streamed audio is
+    ///     diarized whole, so `clipTimestamps` must be empty.
+    ///   - progressCallback: Optional callback for progress updates
+    /// - Returns: Diarization result with speaker segments
+    func diarize(
+        expectedSampleCount: Int,
+        nextSamples: @escaping @Sendable () async throws -> [Float]?,
+        options: (any DiarizationOptions)?,
+        progressCallback: (@Sendable (Progress) -> Void)?
+    ) async throws -> DiarizationResult
+}
