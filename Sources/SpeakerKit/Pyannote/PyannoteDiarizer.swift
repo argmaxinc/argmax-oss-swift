@@ -235,7 +235,9 @@ actor PyannoteDiarizerActor {
                 let expectedChunks = max(1, segmenterModel.maxChunks(for: clip.sampleCount))
                 let counter = EmbeddingBatchCounter()
 
-                let embedderWorkerCount = concurrentEmbedderWorkers ?? min(8, max(2, Int(clipSeconds / 30.0)))
+                // At least one: the embedders are what give in-flight slots back, so with none the segmenter would
+                // fill the limit and wait forever.
+                let embedderWorkerCount = max(1, concurrentEmbedderWorkers ?? min(8, max(2, Int(clipSeconds / 30.0))))
                 self.timings.numberOfEmbedderWorkers = embedderWorkerCount
 
                 let (outputStream, outputContinuation) = AsyncStream.makeStream(of: SpeakerSegmenterOutput.self)

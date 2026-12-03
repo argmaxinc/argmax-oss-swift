@@ -255,7 +255,13 @@ public class SpeakerSegmenterModel: @unchecked Sendable {
                         if workersTakeSlots {
                             guard await inFlightLimit?.acquire() ?? true else { break }
                         }
-                        guard !Task.isCancelled else { break }
+                        // The chunk now holds a slot, taken just above or by the stream's producer, and the slot
+                        // normally goes back with its output. A worker that stops here gives it back itself, so a
+                        // caller's semaphore keeps every slot after a cancelled run.
+                        guard !Task.isCancelled else {
+                            inFlightLimit?.release()
+                            break
+                        }
                         Logging.debug("[SpeakerSegmenter][\(workerID)] inferring chunk \(chunk.index) count: \(chunk.range.count)")
 
                         var output: SpeakerSegmenterOutput

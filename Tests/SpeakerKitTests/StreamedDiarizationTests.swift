@@ -186,6 +186,46 @@ final class StreamedDiarizationTests: XCTestCase {
         XCTAssertEqual(fromStream.speakerCentroidEmbeddings, fromArray.speakerCentroidEmbeddings)
     }
 
+    /// `concurrentEmbedderWorkers: 0` used to mean no embeddings. With an in-flight limit it would mean nobody gives
+    /// slots back and diarization never finishes, so the diarizer runs at least one embedder. Checked with a deadline
+    /// rather than awaited, because the hang would be inside the diarizer's own task, which cancelling this one
+    /// doesn't reach.
+    func testZeroEmbedderWorkersStillFinish() async throws {
+        let audioArray = try loadAudio(repeated: 7)
+        let reference = try await SpeakerKit().diarize(audioArray: audioArray)
+
+        let config = PyannoteConfig()
+        config.concurrentEmbedderWorkers = 0
+        let speakerKit = try await SpeakerKit(config)
+
+        let fromArray = try await value(of: Task { try await speakerKit.diarize(audioArray: audioArray) }, within: 60)
+        let fromStream = try await value(of: Task {
+            try await speakerKit.diarize(expectedSampleCount: audioArray.count, nextSamples: Source(audioArray, sliceSize: 21_845).next)
+        }, within: 60)
+
+        func describe(_ result: DiarizationResult?) -> [String]? {
+            result?.segments.map { "\($0.speaker) \($0.startFrame) \($0.endFrame)" }
+        }
+        XCTAssertNotNil(fromArray, "diarize(audioArray:) didn't finish with zero embedder workers")
+        XCTAssertNotNil(fromStream, "streamed diarize didn't finish with zero embedder workers")
+        XCTAssertEqual(describe(fromArray), describe(reference))
+        XCTAssertEqual(describe(fromStream), describe(reference))
+    }
+
+    /// The task's value, or nil if it hasn't finished within `seconds` (the task is then left running).
+    private func value<T: Sendable>(of task: Task<T, Error>, within seconds: TimeInterval) async throws -> T? {
+        let box = ResultBox<T>()
+        Task { await box.set(await task.result) }
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if let result = await box.result {
+                return try result.get()
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return nil
+    }
+
     func testStreamedDiarizationRefusesClipTimestamps() async throws {
         let speakerKit = try await SpeakerKit()
         do {
@@ -216,5 +256,13 @@ private actor OutputCollector {
 
     func add(_ index: Int) {
         indices.append(index)
+    }
+}
+
+private actor ResultBox<T: Sendable> {
+    private(set) var result: Result<T, Error>?
+
+    func set(_ result: Result<T, Error>) {
+        self.result = result
     }
 }
