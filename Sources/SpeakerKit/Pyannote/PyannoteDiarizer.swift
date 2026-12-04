@@ -238,18 +238,16 @@ actor PyannoteDiarizerActor {
         // every embedding update and drops lower values, so an earlier report would hide all embedding progress.
         // diarizationTask is unstructured, so cancelling this call reaches it only through the handler.
         let embeddingTask = diarizationTask
+        diarizationTask = nil
         try await withTaskCancellationHandler {
             try await embeddingTask?.value
         } onCancel: {
             embeddingTask?.cancel()
         }
-        diarizationTask = nil
         // The caller can be cancelled just after embedding finished; stop before clustering.
         try Task.checkCancellation()
 
         let progressObj = Progress(totalUnitCount: 100)
-        progressObj.completedUnitCount = 0
-        progressCallback?(progressObj)
 
         progressObj.completedUnitCount = 50
         progressCallback?(progressObj)

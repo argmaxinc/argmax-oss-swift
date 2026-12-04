@@ -56,12 +56,12 @@ final class PyannoteIntegrationTests: XCTestCase {
     func testDiarizationReportsEmbeddingProgressBeforeClustering() async throws {
         let audioArray = try loadAudio(named: "VADAudio")
         let speakerKit = try await SpeakerKit()
-        let recorder = ProgressRecorder()
-        _ = try await speakerKit.diarize(audioArray: audioArray) { progress in
-            recorder.append(progress.completedUnitCount)
-        }
+        let (progress, continuation) = AsyncStream.makeStream(of: Int64.self)
+        _ = try await speakerKit.diarize(audioArray: audioArray) { continuation.yield($0.completedUnitCount) }
+        continuation.finish()
 
-        let values = recorder.values
+        var values: [Int64] = []
+        for await value in progress { values.append(value) }
         XCTAssertTrue(values.contains { $0 > 0 && $0 < 85 },
                       "Segmentation + embedding progress (0-85) should reach the caller before clustering, got \(values)")
         XCTAssertTrue(zip(values, values.dropFirst()).allSatisfy { $0 < $1 }, "Progress should only move forward, got \(values)")
@@ -73,56 +73,23 @@ final class PyannoteIntegrationTests: XCTestCase {
         let clip = try loadAudio(named: "VADAudio")
         let audioArray = Array(repeating: clip, count: 20).flatMap { $0 }
         let speakerKit = try await SpeakerKit()
-        let recorder = ProgressRecorder()
-        let relay = CancellationRelay()
+        let (progress, continuation) = AsyncStream.makeStream(of: Int64.self)
         let diarization = Task {
-            try await speakerKit.diarize(audioArray: audioArray) { progress in
-                recorder.append(progress.completedUnitCount)
-                if progress.completedUnitCount > 0 {
-                    relay.cancel()
-                }
-            }
+            defer { continuation.finish() }
+            return try await speakerKit.diarize(audioArray: audioArray) { continuation.yield($0.completedUnitCount) }
         }
-        relay.attach(diarization)
+
+        // The stream buffers early values, so cancelling from here once a value arrives has no race with Task creation.
+        var values: [Int64] = []
+        for await value in progress {
+            values.append(value)
+            if value > 0 { diarization.cancel() }
+        }
 
         do {
             _ = try await diarization.value
-            XCTFail("A cancelled diarization should throw instead of returning a result, got \(recorder.values)")
+            XCTFail("A cancelled diarization should throw instead of returning a result, got \(values)")
         } catch is CancellationError {}
-        XCTAssertLessThan(recorder.values.max() ?? 0, 84, "Embedding should stop soon after the cancel, got \(recorder.values)")
-    }
-}
-
-/// Cancels a task from a callback that may fire before the task handle is stored.
-private final class CancellationRelay: @unchecked Sendable {
-    private let lock = NSLock()
-    private var task: Task<DiarizationResult, Error>?
-    private var isCancelRequested = false
-
-    func attach(_ task: Task<DiarizationResult, Error>) {
-        lock.withLock {
-            self.task = task
-            if isCancelRequested { task.cancel() }
-        }
-    }
-
-    func cancel() {
-        lock.withLock {
-            isCancelRequested = true
-            task?.cancel()
-        }
-    }
-}
-
-private final class ProgressRecorder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var recorded: [Int64] = []
-
-    var values: [Int64] {
-        lock.withLock { recorded }
-    }
-
-    func append(_ value: Int64) {
-        lock.withLock { recorded.append(value) }
+        XCTAssertLessThan(values.max() ?? 0, 84, "Embedding should stop soon after the cancel, got \(values)")
     }
 }
