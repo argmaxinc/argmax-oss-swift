@@ -237,8 +237,6 @@ actor PyannoteDiarizerActor {
         diarizationTask = nil
 
         let progressObj = Progress(totalUnitCount: 100)
-        progressObj.completedUnitCount = 0
-        progressCallback?(progressObj)
 
         progressObj.completedUnitCount = 50
         progressCallback?(progressObj)
