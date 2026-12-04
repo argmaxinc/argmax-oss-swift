@@ -1070,11 +1070,6 @@ open class WhisperKit {
                     callback: callback
                 )
 
-                if case let .failure(firstError)? = chunkedResults.first,
-                   chunkedResults.dropFirst().allSatisfy({ (try? $0.get()) == nil }) {
-                    throw firstError
-                }
-
                 // Update the seek offsets based on the audio chunks
                 let updatedTranscriptionResults = chunker.updateSeekOffsetsForResults(
                     chunkedResults: chunkedResults,
@@ -1082,6 +1077,11 @@ open class WhisperKit {
                 )
 
                 transcribeResults = updatedTranscriptionResults
+
+                if case let .failure(firstError)? = chunkedResults.first,
+                   chunkedResults.dropFirst().allSatisfy({ (try? $0.get()) == nil }) {
+                    throw firstError
+                }
             default:
                 // Audio is short enough to transcribe in a single window and doesn't require chunking
                 // Adjust discovered segment offsets when this audio array represents a slice of a larger file.
