@@ -52,4 +52,44 @@ final class PyannoteIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(result.speakerCount, 0, "Should have at least one speaker")
         XCTAssertFalse(result.segments.isEmpty, "Should have at least one segment")
     }
+
+    func testDiarizationReportsEmbeddingProgressBeforeClustering() async throws {
+        let audioArray = try loadAudio(named: "VADAudio")
+        let speakerKit = try await SpeakerKit()
+        let (progress, continuation) = AsyncStream.makeStream(of: Int64.self)
+        _ = try await speakerKit.diarize(audioArray: audioArray) { continuation.yield($0.completedUnitCount) }
+        continuation.finish()
+
+        var values: [Int64] = []
+        for await value in progress { values.append(value) }
+        XCTAssertTrue(values.contains { $0 > 0 && $0 < 85 },
+                      "Segmentation + embedding progress (0-85) should reach the caller before clustering, got \(values)")
+        XCTAssertTrue(zip(values, values.dropFirst()).allSatisfy { $0 < $1 }, "Progress should only move forward, got \(values)")
+        XCTAssertEqual(values.last, 100, "Progress should end at 100, got \(values)")
+    }
+
+    func testDiarizationStopsWhenCancelledDuringEmbedding() async throws {
+        // Repeat the clip so the segmenter yields many chunks, leaving embedding work to skip after the cancel.
+        let clip = try loadAudio(named: "VADAudio")
+        let audioArray = Array(repeating: clip, count: 20).flatMap { $0 }
+        let speakerKit = try await SpeakerKit()
+        let (progress, continuation) = AsyncStream.makeStream(of: Int64.self)
+        let diarization = Task {
+            defer { continuation.finish() }
+            return try await speakerKit.diarize(audioArray: audioArray) { continuation.yield($0.completedUnitCount) }
+        }
+
+        // The stream buffers early values, so cancelling from here once a value arrives has no race with Task creation.
+        var values: [Int64] = []
+        for await value in progress {
+            values.append(value)
+            if value > 0 { diarization.cancel() }
+        }
+
+        do {
+            _ = try await diarization.value
+            XCTFail("A cancelled diarization should throw instead of returning a result, got \(values)")
+        } catch is CancellationError {}
+        XCTAssertLessThan(values.max() ?? 0, 84, "Embedding should stop soon after the cancel, got \(values)")
+    }
 }
