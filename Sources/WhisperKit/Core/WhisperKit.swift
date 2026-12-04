@@ -999,6 +999,7 @@ open class WhisperKit {
     // MARK: - Transcribe single audio sample array
 
     /// Main entry point for transcribing audio
+    /// With VAD chunking, returns results from successful chunks and throws the first chunk error if all chunks fail.
     /// - Parameters:
     ///   - audioArray: Array of 16khz raw float audio samples
     ///   - decodeOptions: Options for how to transcribe audio. Including a chunking strategy and the number of concurrent workers will paralleize this task.
@@ -1076,6 +1077,11 @@ open class WhisperKit {
                 )
 
                 transcribeResults = updatedTranscriptionResults
+
+                if case let .failure(firstError)? = chunkedResults.first,
+                   chunkedResults.dropFirst().allSatisfy({ (try? $0.get()) == nil }) {
+                    throw firstError
+                }
             default:
                 // Audio is short enough to transcribe in a single window and doesn't require chunking
                 // Adjust discovered segment offsets when this audio array represents a slice of a larger file.

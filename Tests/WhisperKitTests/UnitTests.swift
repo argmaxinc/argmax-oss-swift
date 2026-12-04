@@ -2547,6 +2547,48 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(endIndex6, 11)
     }
 
+    func testVADChunkFailures() async throws {
+        final class StubWhisperKit: WhisperKit {
+            var chunkResults: [Result<[TranscriptionResult], Swift.Error>] = []
+
+            override func transcribeWithOptions(
+                audioArrays: [[Float]],
+                decodeOptionsArray: [DecodingOptions?],
+                seekOffsets: [Int]?,
+                callback: TranscriptionCallback?
+            ) async -> [Result<[TranscriptionResult], Swift.Error>] {
+                XCTAssertEqual(audioArrays.count, chunkResults.count)
+                return chunkResults
+            }
+        }
+
+        let kit = try await StubWhisperKit(WhisperKitConfig(load: false, download: false))
+        let audio = Array(repeating: Float(0), count: 40 * WhisperKit.sampleRate)
+        let options = DecodingOptions(chunkingStrategy: .vad)
+        let firstError = WhisperError.transcriptionFailed("first chunk")
+
+        kit.chunkResults = [.failure(firstError), .failure(WhisperError.decodingFailed("second chunk"))]
+        do {
+            _ = try await kit.transcribe(audioArray: audio, decodeOptions: options)
+            XCTFail("Expected the first chunk error")
+        } catch {
+            XCTAssertEqual(error as? WhisperError, firstError)
+        }
+
+        kit.chunkResults = [.failure(firstError), .success([])]
+        let empty = try await kit.transcribe(audioArray: audio, decodeOptions: options)
+        XCTAssertTrue(empty.isEmpty)
+
+        let transcript = TranscriptionResult(text: "hello", segments: [], language: "en", timings: .init())
+        kit.chunkResults = [.failure(firstError), .success([transcript])]
+        let partial = try await kit.transcribe(audioArray: audio, decodeOptions: options)
+        XCTAssertEqual(partial.map(\.text), ["hello"])
+
+        kit.chunkResults = []
+        let noChunks = try await kit.transcribe(audioArray: audio, decodeOptions: .init(clipTimestamps: [0, 0], chunkingStrategy: .vad))
+        XCTAssertTrue(noChunks.isEmpty)
+    }
+
     func testVADAudioChunker() async throws {
         let chunker = VADAudioChunker()
         // Setting windowSamples to default value as WhisperKit.windowSamples is not accessible in this scope
