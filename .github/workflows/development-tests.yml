@@ -24,7 +24,7 @@ jobs:
     with:
       ios-version: "27.0"
       ios-device: "iPhone 18 Pro"
-      watchos-version: "27.0"
+      watchos-version: "27.2"
       visionos-version: "27.0"
       macos-runner: "xcode-27"
       xcode-version: "27.0"
