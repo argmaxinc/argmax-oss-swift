@@ -31,7 +31,7 @@ jobs:
           - os: xcode-27
             ios-version: "27.0"
             ios-device: "iPhone 18 Pro"
-            watchos-version: "27.0"
+            watchos-version: "27.2"
             visionos-version: "27.0"
             xcode-version: "27.0"
     uses: ./.github/workflows/unit-tests.yml

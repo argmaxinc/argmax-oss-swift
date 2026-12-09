@@ -2239,6 +2239,57 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(uniqueArray, ["model1", "model2", "model3"], "Ordered set should contain unique elements in order")
     }
 
+    // MARK: - TokenSampler Tests
+
+    func testGreedySamplerPicksArgmax() async throws {
+        let values: [FloatType] = [0.5, 2.25, -1, 2, -FloatType.infinity]
+        let logits = try MLMultiArray.logits(values)
+        let sampler = GreedyTokenSampler(temperature: 0, eotToken: 4, decodingOptions: DecodingOptions())
+        let result = await sampler.update(tokens: [7], logits: logits, logProbs: [-0.5])
+
+        XCTAssertEqual(result.tokens, [7, 1])
+        XCTAssertEqual(result.logProbs[0], -0.5)
+        XCTAssertEqual(result.logProbs[1], expectedLogProb(of: 1, in: values), accuracy: 1e-5)
+        XCTAssertFalse(result.completed)
+    }
+
+    func testTemperatureSamplerKeepsDominantToken() async throws {
+        // A scaled gap of 18 leaves the other candidates near 1e-8, below Float32 resolution next to 1
+        var values = [FloatType](repeating: 0, count: 8)
+        values[3] = 3.6
+        let logits = try MLMultiArray.logits(values)
+        let sampler = GreedyTokenSampler(temperature: 0.2, eotToken: 7, decodingOptions: DecodingOptions())
+
+        for _ in 0..<200 {
+            let result = await sampler.update(tokens: [], logits: logits, logProbs: [])
+            XCTAssertEqual(result.tokens, [3])
+            XCTAssertEqual(result.logProbs[0], 0, accuracy: 1e-6)
+        }
+    }
+
+    func testTemperatureSamplerDrawsFromTopK() async throws {
+        let values: [FloatType] = [0, 4, 1, 4, 0.5]
+        let logits = try MLMultiArray.logits(values)
+        let sampler = GreedyTokenSampler(temperature: 1, eotToken: 0, decodingOptions: DecodingOptions(topK: 2))
+
+        var sampled = Set<Int>()
+        for _ in 0..<200 {
+            let result = await sampler.update(tokens: [], logits: logits, logProbs: [])
+            let token = try XCTUnwrap(result.tokens.first)
+            XCTAssertTrue([1, 3].contains(token))
+            XCTAssertEqual(result.logProbs[0], expectedLogProb(of: token, in: values), accuracy: 1e-5)
+            sampled.insert(token)
+        }
+        XCTAssertEqual(sampled, [1, 3])
+    }
+
+    private func expectedLogProb(of token: Int, in logits: [FloatType]) -> Float {
+        let values = logits.map { Double(Float($0)) }
+        let maximum = values.max()!
+        let logSumExp = maximum + log(values.map { exp($0 - maximum) }.reduce(0, +))
+        return Float(values[token] - logSumExp)
+    }
+
     // MARK: - LogitsFilter Tests
 
     func testSuppressTokensFilter() throws {
