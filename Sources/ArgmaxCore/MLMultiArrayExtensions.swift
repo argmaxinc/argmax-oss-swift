@@ -1,6 +1,7 @@
 //  For licensing see accompanying LICENSE.md file.
 //  Copyright © 2024 Argmax, Inc. All rights reserved.
 
+import Accelerate
 import CoreML
 
 // MARK: - MLMultiArray Creation
@@ -116,6 +117,52 @@ public extension MLMultiArray {
     @available(*, deprecated, message: "Use fill(indexes: [[Int]], with:) instead.")
     func fill<Value>(indexes: [[NSNumber]], with value: Value) {
         fill(indexes: indexes.map { $0.map(\.intValue) }, with: value)
+    }
+}
+
+// MARK: - Conversion
+
+package extension MLMultiArray {
+    /// Returns every element converted to `Float`, in row-major order.
+    func toFloatArray() -> [Float] {
+        // Padded or strided storage can't be copied in one pass, so let CoreML convert it element by element
+        guard isRowMajorContiguous else { return MLShapedArray<Float>(converting: self).scalars }
+        switch dataType {
+            case .float16:
+                return withUnsafeBytes { bytes in
+                    [Float](unsafeUninitializedCapacity: count) { buffer, initializedCount in
+                        var source = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: bytes.baseAddress),
+                            height: 1,
+                            width: vImagePixelCount(count),
+                            rowBytes: count * 2
+                        )
+                        var destination = vImage_Buffer(
+                            data: buffer.baseAddress,
+                            height: 1,
+                            width: vImagePixelCount(count),
+                            rowBytes: count * MemoryLayout<Float>.stride
+                        )
+                        vImageConvert_Planar16FtoPlanarF(&source, &destination, 0)
+                        initializedCount = count
+                    }
+                }
+            case .float32:
+                return withUnsafeBufferPointer(ofType: Float.self) { Array($0.prefix(count)) }
+            default:
+                return MLShapedArray<Float>(converting: self).scalars
+        }
+    }
+
+    /// True when the elements sit back to back in row-major order with no padding.
+    /// Dimensions of length 1 are skipped, since their stride never moves through memory.
+    private var isRowMajorContiguous: Bool {
+        var expectedStride = 1
+        for (dimension, stride) in zip(shape, strides).reversed() where dimension.intValue > 1 {
+            guard stride.intValue == expectedStride else { return false }
+            expectedStride *= dimension.intValue
+        }
+        return true
     }
 }
 
