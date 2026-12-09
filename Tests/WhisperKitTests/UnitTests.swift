@@ -733,6 +733,60 @@ final class UnitTests: XCTestCase {
 
     // MARK: - Decoder Tests
 
+    func testDetectLanguageThrowsWhenModelUnloaded() async throws {
+        let (decoder, inputs, sampler, encoderOutput, options) = try await MockTextDecoder.makePromptDecodingContext()
+        decoder.isModelUnloaded = true
+
+        do {
+            _ = try await decoder.detectLanguage(from: encoderOutput, using: inputs, sampler: sampler, options: options, temperature: 0)
+            XCTFail("detectLanguage should throw when the model is unloaded")
+        } catch let error as WhisperError {
+            guard case .decodingLogitsFailed = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testDecodeTextThrowsWhenModelUnloaded() async throws {
+        // As when `unloadModels()` lands between iterations of a decode loop that is still running
+        let (decoder, inputs, sampler, encoderOutput, options) = try await MockTextDecoder.makePromptDecodingContext()
+        decoder.isModelUnloaded = true
+
+        do {
+            _ = try await decoder.decodeText(from: encoderOutput, using: inputs, sampler: sampler, options: options)
+            XCTFail("decodeText should throw when the model is unloaded")
+        } catch let error as WhisperError {
+            guard case .decodingLogitsFailed = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testDecodeTextThrowsWhenSamplerReturnsNoTokens() async throws {
+        // A custom sampler that returns an empty result
+        struct EmptySampler: TokenSampling {
+            func update(tokens: [Int], logits: MLMultiArray, logProbs: [Float]) async -> SamplingResult {
+                SamplingResult(tokens: [], logProbs: [], completed: false)
+            }
+
+            func finalize(tokens: [Int], logProbs: [Float]) -> SamplingResult {
+                SamplingResult(tokens: tokens, logProbs: logProbs, completed: true)
+            }
+        }
+
+        let (decoder, inputs, _, encoderOutput, options) = try await MockTextDecoder.makePromptDecodingContext()
+        decoder.script = [MockTextDecoder.Prediction(token: 100, confident: true)]
+
+        do {
+            _ = try await decoder.decodeText(from: encoderOutput, using: inputs, sampler: EmptySampler(), options: options)
+            XCTFail("decodeText should throw when the sampler returns no tokens")
+        } catch let error as WhisperError {
+            guard case .decodingFailed = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
     func testDecoderOutput() async throws {
         let textDecoder = TextDecoder()
         let decodingOptions = DecodingOptions()
@@ -1942,6 +1996,31 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(result.segments.first?.text, " and so my fellow americans ask not what your country can do for you ask what you can do for your country")
     }
 
+    func testLoadModelsStateWithCustomLoader() async throws {
+        final class CustomLoaderWhisperKit: WhisperKit {
+            var shouldFail = false
+            override func loadModelComponents(prewarmMode: Bool) async throws {
+                if shouldFail { throw WhisperError.modelsUnavailable("custom loader failed") }
+            }
+        }
+
+        let whisperKit = try await CustomLoaderWhisperKit(WhisperKitConfig(load: false, download: false))
+        try await whisperKit.prewarmModels()
+        XCTAssertEqual(whisperKit.modelState, .prewarmed)
+
+        whisperKit.shouldFail = true
+        do {
+            try await whisperKit.loadModels()
+            XCTFail("Expected loadModels to throw")
+        } catch {}
+        XCTAssertEqual(whisperKit.modelState, .unloaded)
+
+        whisperKit.shouldFail = false
+        try await whisperKit.prewarmModels()
+        await whisperKit.unloadModels()
+        XCTAssertEqual(whisperKit.modelState, .unloaded)
+    }
+
     func testCallbacks() async throws {
         let config = WhisperKitConfig(
             model: "tiny",
@@ -2199,6 +2278,57 @@ final class UnitTests: XCTestCase {
         let testArray = ["model1", "model2", "model1", "model3", "model2"]
         let uniqueArray = testArray.orderedSet
         XCTAssertEqual(uniqueArray, ["model1", "model2", "model3"], "Ordered set should contain unique elements in order")
+    }
+
+    // MARK: - TokenSampler Tests
+
+    func testGreedySamplerPicksArgmax() async throws {
+        let values: [FloatType] = [0.5, 2.25, -1, 2, -FloatType.infinity]
+        let logits = try MLMultiArray.logits(values)
+        let sampler = GreedyTokenSampler(temperature: 0, eotToken: 4, decodingOptions: DecodingOptions())
+        let result = await sampler.update(tokens: [7], logits: logits, logProbs: [-0.5])
+
+        XCTAssertEqual(result.tokens, [7, 1])
+        XCTAssertEqual(result.logProbs[0], -0.5)
+        XCTAssertEqual(result.logProbs[1], expectedLogProb(of: 1, in: values), accuracy: 1e-5)
+        XCTAssertFalse(result.completed)
+    }
+
+    func testTemperatureSamplerKeepsDominantToken() async throws {
+        // A scaled gap of 18 leaves the other candidates near 1e-8, below Float32 resolution next to 1
+        var values = [FloatType](repeating: 0, count: 8)
+        values[3] = 3.6
+        let logits = try MLMultiArray.logits(values)
+        let sampler = GreedyTokenSampler(temperature: 0.2, eotToken: 7, decodingOptions: DecodingOptions())
+
+        for _ in 0..<200 {
+            let result = await sampler.update(tokens: [], logits: logits, logProbs: [])
+            XCTAssertEqual(result.tokens, [3])
+            XCTAssertEqual(result.logProbs[0], 0, accuracy: 1e-6)
+        }
+    }
+
+    func testTemperatureSamplerDrawsFromTopK() async throws {
+        let values: [FloatType] = [0, 4, 1, 4, 0.5]
+        let logits = try MLMultiArray.logits(values)
+        let sampler = GreedyTokenSampler(temperature: 1, eotToken: 0, decodingOptions: DecodingOptions(topK: 2))
+
+        var sampled = Set<Int>()
+        for _ in 0..<200 {
+            let result = await sampler.update(tokens: [], logits: logits, logProbs: [])
+            let token = try XCTUnwrap(result.tokens.first)
+            XCTAssertTrue([1, 3].contains(token))
+            XCTAssertEqual(result.logProbs[0], expectedLogProb(of: token, in: values), accuracy: 1e-5)
+            sampled.insert(token)
+        }
+        XCTAssertEqual(sampled, [1, 3])
+    }
+
+    private func expectedLogProb(of token: Int, in logits: [FloatType]) -> Float {
+        let values = logits.map { Double(Float($0)) }
+        let maximum = values.max()!
+        let logSumExp = maximum + log(values.map { exp($0 - maximum) }.reduce(0, +))
+        return Float(values[token] - logSumExp)
     }
 
     // MARK: - LogitsFilter Tests
