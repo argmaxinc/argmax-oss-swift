@@ -1896,6 +1896,22 @@ final class UnitTests: XCTestCase {
         XCTAssertLessThan(speechSegment.noSpeechProb, 0.2)
     }
 
+    func testSoftmaxProbabilityAcrossLogitsDataTypes() throws {
+        let values: [Float] = [1.0, 2.0, 3.0, -1.5, 0.5]
+        let expected = exp(values[2] - 3.0) / values.reduce(Float(0)) { $0 + exp($1 - 3.0) }
+
+        for dataType in [MLMultiArrayDataType.float16, .float32, .double] {
+            let logits = try MLMultiArray(shape: [1, 1, NSNumber(value: values.count)], dataType: dataType)
+            for (index, value) in values.enumerated() {
+                logits[index] = NSNumber(value: value)
+            }
+
+            let probability = TextDecoder.softmaxProbability(of: 2, in: logits)
+            XCTAssertEqual(probability, expected, accuracy: 1e-3, "Unexpected probability for \(dataType)")
+            XCTAssertEqual(TextDecoder.softmaxProbability(of: values.count, in: logits), 0, "Out of range token should give 0 for \(dataType)")
+        }
+    }
+
     func testTemperatureIncrement() async throws {
         let config = WhisperKitConfig(model: "tiny", verbose: true, logLevel: .debug)
         let whisperKit = try await WhisperKit(config)

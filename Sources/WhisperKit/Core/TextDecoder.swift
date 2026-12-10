@@ -550,7 +550,7 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
 
     /// Softmax probability of one token over the whole vocabulary.
     static func softmaxProbability(of token: Int, in logits: MLMultiArray) -> Float {
-        let values = MLShapedArray<FloatType>(logits).scalars.map { Float($0) }
+        let values = logits.toFloatArray()
         guard values.indices.contains(token), let maxLogit = values.max() else { return 0 }
         let sumExp = values.reduce(Float(0)) { $0 + exp($1 - maxLogit) }
         return exp(values[token] - maxLogit) / sumExp
