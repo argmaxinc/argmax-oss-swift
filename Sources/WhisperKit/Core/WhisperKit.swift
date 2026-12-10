@@ -1069,6 +1069,11 @@ open class WhisperKit {
                     callback: callback
                 )
 
+                // A cancelled chunk is not a decoding failure; report the cancellation instead of a partial transcript
+                if chunkedResults.contains(where: { if case .failure(let error) = $0 { return error is CancellationError } else { return false } }) {
+                    throw CancellationError()
+                }
+
                 // Update the seek offsets based on the audio chunks
                 let updatedTranscriptionResults = chunker.updateSeekOffsetsForResults(
                     chunkedResults: chunkedResults,
