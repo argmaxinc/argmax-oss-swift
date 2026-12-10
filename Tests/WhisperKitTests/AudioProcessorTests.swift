@@ -137,6 +137,23 @@ final class AudioProcessorTests: XCTestCase {
         XCTAssertEqual(processedChunks, 1, "Should process exactly 1 chunk for 5 second audio with 10 second chunks")
     }
 
+    /// Verifies that loadAudio throws for a negative start or an end before the start, and clamps an end past the file length.
+    func testLoadAudioThrowsForInvalidTimeRange() throws {
+        let path = try createMockAudioFile16k(duration: 2.0)
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        // Start after the end of the file
+        XCTAssertThrowsError(try AudioProcessor.loadAudio(fromPath: path, startTime: 5.0))
+        // Start after the requested end
+        XCTAssertThrowsError(try AudioProcessor.loadAudio(fromPath: path, startTime: 1.5, endTime: 0.5))
+        // Negative start
+        XCTAssertThrowsError(try AudioProcessor.loadAudio(fromPath: path, startTime: -1.0))
+
+        // An end past the file is still clamped to the file length
+        let clamped = try AudioProcessor.loadAudio(fromPath: path, startTime: 1.0, endTime: 10.0)
+        XCTAssertEqual(Int(clamped.frameLength), WhisperKit.sampleRate)
+    }
+
     /// Tests incremental loading with zero-length audio.
     /// Verifies that empty audio files are handled gracefully
     func testIncrementalLoadZeroLength() async throws {
