@@ -113,10 +113,11 @@ open class TranscribeTask {
             let windowPadding = Int(options.windowClipTime * Float(WhisperKit.sampleRate))
 
             let windowSamples = featureExtractor.windowSamples ?? Constants.defaultWindowSamples
-            // Always decode the first window, so a clip no longer than the padding is not dropped
-            var isFirstWindow = true
-            while seek < seekClipEnd, isFirstWindow || seek < seekClipEnd - windowPadding {
-                isFirstWindow = false
+            // Always decode a window that hasn't been covered yet, so a clip or remainder no longer than the padding is not dropped
+            let clipEnd = min(seekClipEnd, contentFrames)
+            var decodedUntil = seekClipStart
+            while seek < clipEnd, decodedUntil < clipEnd || seek < clipEnd - windowPadding {
+                decodedUntil = max(decodedUntil, min(seek + windowSamples, clipEnd))
                 let windowSeek = seek
                 // calculate new encoder segment features
                 let timeOffset = Float(seek) / Float(WhisperKit.sampleRate)
