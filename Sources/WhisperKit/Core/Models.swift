@@ -1494,12 +1494,13 @@ public enum Constants {
                     )
                 ),
                 DeviceSupport(
-                    chips: "A16, A17 Pro, A18, A19",
+                    chips: "A16, A17 Pro, A18, A19, A20",
                     identifiers: [
                         "iPhone15",
                         "iPhone16",
                         "iPhone17",
                         "iPhone18",
+                        "iPhone19",
                         "iPad15,7",
                         "iPad15,8",
                         "iPad16,1",
@@ -1586,6 +1587,10 @@ public enum Constants {
                         "iPad14,11",
                         "iPad15",
                         "iPad16",
+                        "iPad16,8",
+                        "iPad16,9",
+                        "iPad16,10",
+                        "iPad16,11",
                         "iPad17,1",
                         "iPad17,2",
                         "iPad17,3",
