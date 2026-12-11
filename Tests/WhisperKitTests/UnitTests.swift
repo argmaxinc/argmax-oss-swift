@@ -3043,8 +3043,7 @@ final class UnitTests: XCTestCase {
         let promptlessWords = promptless.segments.compactMap { $0.words }.flatMap { $0 }
         XCTAssertFalse(promptlessWords.isEmpty, "Promptless run should produce word timings")
 
-        let whisperKit = try await WhisperKit(WhisperKitConfig(model: "tiny", load: true))
-        let tokenizer = try XCTUnwrap(whisperKit.tokenizer)
+        let tokenizer = try await ModelUtilities.loadTokenizer(for: .tiny)
         let promptTokens = tokenizer.encode(text: " Wexford Ballymore Kilcullen")
         let prompted = try await XCTUnwrapAsync(
             await transcribe(with: .tiny, options: DecodingOptions(wordTimestamps: true, promptTokens: promptTokens)),
