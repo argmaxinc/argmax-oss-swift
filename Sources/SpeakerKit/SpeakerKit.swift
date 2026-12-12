@@ -70,6 +70,43 @@ open class SpeakerKit: @unchecked Sendable {
         return try await diarizer.diarize(audioArray: audioArray, options: options, progressCallback: progressCallback)
     }
 
+    /// Processes audio handed over a piece at a time and returns labeled speaker
+    /// segments, the same ones ``diarize(audioArray:options:progressCallback:)``
+    /// returns for the same samples.
+    ///
+    /// With the Pyannote backend, memory stays about flat however long the audio
+    /// is: only the chunks being worked on are held, never the whole recording.
+    /// A custom diarizer that is not a ``StreamingDiarizer`` gets the samples
+    /// gathered into one array.
+    ///
+    /// - Parameters:
+    ///   - expectedSampleCount: About how many samples the audio has. It sizes
+    ///     progress and worker counts only; the audio ends where `nextSamples` says.
+    ///   - nextSamples: Returns the next 16 kHz mono samples, any number at a time,
+    ///     and `nil` once the audio has ended. Called by one task at a time.
+    ///   - options: Diarization options. Nil uses the defaults. `clipTimestamps`
+    ///     must be empty: streamed audio is diarized whole.
+    ///   - progressCallback: Optional callback for progress updates.
+    /// - Returns: Labeled speaker segments with timings.
+    open func diarize(
+        expectedSampleCount: Int,
+        nextSamples: @escaping @Sendable () async throws -> [Float]?,
+        options: (any DiarizationOptions)? = nil,
+        progressCallback: (@Sendable (Progress) -> Void)? = nil
+    ) async throws -> DiarizationResult {
+        try await ensureModelsLoaded()
+        guard let streaming = diarizer as? any StreamingDiarizer else {
+            let audioArray = try await gatherSamples(expectedSampleCount: expectedSampleCount, nextSamples: nextSamples)
+            return try await diarizer.diarize(audioArray: audioArray, options: options, progressCallback: progressCallback)
+        }
+        return try await streaming.diarize(
+            expectedSampleCount: expectedSampleCount,
+            nextSamples: nextSamples,
+            options: options,
+            progressCallback: progressCallback
+        )
+    }
+
     /// Builds RTTM lines from a diarization result, optionally aligned to a transcription.
     /// - Parameters:
     ///   - diarizationResult: Result from `diarize(audioArray:options:)`.

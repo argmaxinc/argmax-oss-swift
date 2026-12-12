@@ -33,7 +33,7 @@ struct DiarizerConfig {
 
 /// Pyannote-based speaker diarization implementation
 @available(macOS 13, iOS 16, watchOS 10, visionOS 1, *)
-public final class PyannoteDiarizer: Diarizer, @unchecked Sendable {
+public final class PyannoteDiarizer: StreamingDiarizer, @unchecked Sendable {
     private let loader: PyannoteModelLoader
     private let downloader: ModelDownloader
     private let diarizerActor: PyannoteDiarizerActor
@@ -76,6 +76,20 @@ public final class PyannoteDiarizer: Diarizer, @unchecked Sendable {
         progressCallback: (@Sendable (Progress) -> Void)? = nil
     ) async throws -> DiarizationResult {
         try await diarizerActor.diarize(audioArray: audioArray, options: options, progressCallback: progressCallback)
+    }
+
+    public func diarize(
+        expectedSampleCount: Int,
+        nextSamples: @escaping @Sendable () async throws -> [Float]?,
+        options: (any DiarizationOptions)? = nil,
+        progressCallback: (@Sendable (Progress) -> Void)? = nil
+    ) async throws -> DiarizationResult {
+        try await diarizerActor.diarize(
+            expectedSampleCount: expectedSampleCount,
+            nextSamples: nextSamples,
+            options: options,
+            progressCallback: progressCallback
+        )
     }
 }
 
@@ -142,21 +156,63 @@ actor PyannoteDiarizerActor {
         timings = .init()
     }
 
+    /// Where one clip's samples come from.
+    private enum ClipAudio: Sendable {
+        /// The caller's array and the clip's range in it.
+        case array([Float], Range<Int>)
+        /// Samples handed over in order, `nil` at the end.
+        case stream(@Sendable () async throws -> [Float]?)
+    }
+
     func initialize(
         audioArray: [Float],
         options: PyannoteDiarizationOptions? = nil,
         progressCallback: (@Sendable (Progress) -> Void)? = nil
     ) async throws {
+        let seekClips = prepareSeekClips(contentFrames: audioArray.count, options: options)
+        Logging.debug("[PyannoteDiarizer] audioArray: \(audioArray.count), seekClips: \(seekClips)")
+
+        try await initialize(
+            clips: seekClips.map { (audio: .array(audioArray, $0.0..<$0.1), sampleCount: $0.1 - $0.0) },
+            audioLength: audioArray.count,
+            progressCallback: progressCallback
+        )
+    }
+
+    func initialize(
+        expectedSampleCount: Int,
+        nextSamples: @escaping @Sendable () async throws -> [Float]?,
+        options: PyannoteDiarizationOptions? = nil,
+        progressCallback: (@Sendable (Progress) -> Void)? = nil
+    ) async throws {
+        // Clips are seek points into an array. A stream is read once, in order, so it is diarized whole rather than
+        // quietly diarizing the wrong audio.
+        guard (options?.clipTimestamps ?? []).isEmpty else {
+            throw SpeakerKitError.invalidConfiguration("clipTimestamps needs diarize(audioArray:); streamed audio is diarized whole")
+        }
+        try await initialize(
+            clips: [(audio: .stream(nextSamples), sampleCount: expectedSampleCount)],
+            audioLength: nil,
+            progressCallback: progressCallback
+        )
+    }
+
+    /// - Parameters:
+    ///   - clips: The audio to segment, with each clip's sample count: exact for an array, the caller's estimate for
+    ///     a stream, used for progress and the embedder worker count only.
+    ///   - audioLength: The whole audio's length, or nil for a stream, which sets it once it has ended.
+    private func initialize(
+        clips: [(audio: ClipAudio, sampleCount: Int)],
+        audioLength: Int?,
+        progressCallback: (@Sendable (Progress) -> Void)?
+    ) async throws {
         await reset()
         timings.pipelineStart = CFAbsoluteTimeGetCurrent()
 
         try await loadModels()
-        audioLength = audioArray.count
+        self.audioLength = audioLength ?? 0
 
-        let seekClips = prepareSeekClips(contentFrames: audioArray.count, options: options)
-        Logging.debug("[PyannoteDiarizer] audioArray: \(audioArray.count), seekClips: \(seekClips)")
-
-        let totalAudioSeconds = seekClips.reduce(0.0) { $0 + Double($1.1 - $1.0) / Double(WhisperKit.sampleRate) }
+        let totalAudioSeconds = clips.reduce(0.0) { $0 + Double($1.sampleCount) / Double(WhisperKit.sampleRate) }
 
         let segmenterModel = config.segmenterModel
         let embedderModel = config.embedderModel
@@ -171,22 +227,25 @@ actor PyannoteDiarizerActor {
         diarizationTask = Task {
             var processedAudioSeconds = 0.0
 
-            for (seekClipStart, seekClipEnd) in seekClips {
+            for clip in clips {
                 try Task.checkCancellation()
 
-                let audioClip = Array(audioArray[seekClipStart..<seekClipEnd])
-                let clipSeconds = Double(audioClip.count) / Double(WhisperKit.sampleRate)
-                self.timings.inputAudioSeconds += clipSeconds
+                let clipSeconds = Double(clip.sampleCount) / Double(WhisperKit.sampleRate)
 
-                let expectedChunks = max(1, segmenterModel.maxChunks(for: audioClip.count))
+                let expectedChunks = max(1, segmenterModel.maxChunks(for: clip.sampleCount))
                 let counter = EmbeddingBatchCounter()
 
-                let embedderWorkerCount = concurrentEmbedderWorkers ?? min(8, max(2, Int(clipSeconds / 30.0)))
+                // At least one: the embedders are what give in-flight slots back, so with none the segmenter would
+                // fill the limit and wait forever.
+                let embedderWorkerCount = max(1, concurrentEmbedderWorkers ?? min(8, max(2, Int(clipSeconds / 30.0))))
                 self.timings.numberOfEmbedderWorkers = embedderWorkerCount
 
                 let (outputStream, outputContinuation) = AsyncStream.makeStream(of: SpeakerSegmenterOutput.self)
+                // Each segmenter output holds the chunk audio and the model outputs (tens of MB). Allow one per
+                // segmenter worker plus one per embedder worker, so memory no longer grows with the recording length.
+                let inFlightLimit = AsyncSemaphore(slots: max(1, segmenterModel.concurrentWorkers) + embedderWorkerCount)
 
-                try await withThrowingTaskGroup(of: Void.self) { group in
+                let clipSampleCount = try await withThrowingTaskGroup(of: Int?.self) { group in
                     for _ in 0..<embedderWorkerCount {
                         group.addTask { [processedAudioSeconds, progressReporter] in
                             for await output in outputStream {
@@ -198,6 +257,7 @@ actor PyannoteDiarizerActor {
                                 } catch {
                                     Logging.error("[PyannoteDiarizer] Error processing embeddings: \(error)")
                                 }
+                                inFlightLimit.release()
                                 let elapsed = (CFAbsoluteTimeGetCurrent() - startTime) * 1_000
                                 await counter.add(time: elapsed)
 
@@ -206,19 +266,46 @@ actor PyannoteDiarizerActor {
                                 let completed = Int64(min(max(fraction, 0), 0.99) * 100)
                                 await progressReporter.report(completed: completed)
                             }
+                            return nil
                         }
                     }
 
                     group.addTask {
                         let segmenterStart = CFAbsoluteTimeGetCurrent()
-                        try await segmenterModel.predict(audioArray: audioClip, outputContinuation: outputContinuation)
+                        let sampleCount: Int
+                        switch clip.audio {
+                        case .array(let audioArray, let range):
+                            let audioClip = Array(audioArray[range])
+                            try await segmenterModel.predict(
+                                audioArray: audioClip,
+                                outputContinuation: outputContinuation,
+                                inFlightLimit: inFlightLimit
+                            )
+                            sampleCount = audioClip.count
+                        case .stream(let nextSamples):
+                            sampleCount = try await segmenterModel.predict(
+                                nextSamples: nextSamples,
+                                outputContinuation: outputContinuation,
+                                inFlightLimit: inFlightLimit
+                            )
+                        }
                         await counter.addSegmenterTime((CFAbsoluteTimeGetCurrent() - segmenterStart) * 1_000)
+                        return sampleCount
                     }
 
                     // Drain the group to propagate any error thrown by the segmenter model
-                    for try await _ in group {}
+                    var sampleCount = 0
+                    for try await count in group {
+                        if let count { sampleCount = count }
+                    }
+                    return sampleCount
                 }
 
+                self.timings.inputAudioSeconds += Double(clipSampleCount) / Double(WhisperKit.sampleRate)
+                if audioLength == nil {
+                    // A stream's length, known now that it has ended.
+                    self.audioLength += clipSampleCount
+                }
                 let snap = await counter.snapshot()
                 self.timings.segmenterTime += snap.segmenterTime
                 self.timings.embedderTime += snap.embedderTime
@@ -370,9 +457,30 @@ actor PyannoteDiarizerActor {
 
     func diarize(audioArray: [Float], options: (any DiarizationOptions)?, progressCallback: (@Sendable (Progress) -> Void)?) async throws -> DiarizationResult {
         let opts = options as? PyannoteDiarizationOptions
+        return try await diarize(options: opts, progressCallback: progressCallback) { progress in
+            try await self.initialize(audioArray: audioArray, options: opts, progressCallback: progress)
+        }
+    }
 
+    func diarize(
+        expectedSampleCount: Int,
+        nextSamples: @escaping @Sendable () async throws -> [Float]?,
+        options: (any DiarizationOptions)?,
+        progressCallback: (@Sendable (Progress) -> Void)?
+    ) async throws -> DiarizationResult {
+        let opts = options as? PyannoteDiarizationOptions
+        return try await diarize(options: opts, progressCallback: progressCallback) { progress in
+            try await self.initialize(expectedSampleCount: expectedSampleCount, nextSamples: nextSamples, options: opts, progressCallback: progress)
+        }
+    }
+
+    private func diarize(
+        options opts: PyannoteDiarizationOptions?,
+        progressCallback: (@Sendable (Progress) -> Void)?,
+        initialize: ((@Sendable (Progress) -> Void)?) async throws -> Void
+    ) async throws -> DiarizationResult {
         guard let progressCallback else {
-            try await initialize(audioArray: audioArray, options: opts, progressCallback: nil)
+            try await initialize(nil)
             var result = try await clusterSpeakers(with: config.clusterer, options: opts, progressCallback: nil)
             if let minActiveOffset = opts?.minActiveOffset {
                 result.updateSegments(minActiveOffset: minActiveOffset)
@@ -385,7 +493,7 @@ actor PyannoteDiarizerActor {
         let diarizationProgress = Progress(totalUnitCount: 100)
         progressCallback(diarizationProgress)
 
-        try await initialize(audioArray: audioArray, options: opts) { @Sendable child in
+        try await initialize { @Sendable child in
             let value = Int64(child.fractionCompleted * 85)
             if value > diarizationProgress.completedUnitCount {
                 diarizationProgress.completedUnitCount = value
