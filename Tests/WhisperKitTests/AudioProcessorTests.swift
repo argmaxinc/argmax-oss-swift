@@ -434,6 +434,50 @@ final class AudioProcessorTests: XCTestCase {
         return audioURL.path
     }
 
+    func testVADAudioChunkerClampsClipEndToAudioLength() async throws {
+        let sampleRate = WhisperKit.sampleRate
+        let audioArray = (0..<(sampleRate * 70)).map { 0.5 * sin(Float($0) * 0.05) }
+        let maxChunkLength = sampleRate * 30
+
+        // Clip end is well past the end of the 70s recording
+        var options = DecodingOptions()
+        options.clipTimestamps = [0, 600]
+        let chunks = try await VADAudioChunker().chunkAll(
+            audioArray: audioArray,
+            maxChunkLength: maxChunkLength,
+            decodeOptions: options
+        )
+
+        XCTAssertEqual(chunks.first?.seekOffsetIndex, 0)
+        for (previous, next) in zip(chunks, chunks.dropFirst()) {
+            XCTAssertEqual(previous.seekOffsetIndex + previous.audioSamples.count, next.seekOffsetIndex)
+        }
+        let lastChunk = try XCTUnwrap(chunks.last)
+        XCTAssertEqual(lastChunk.seekOffsetIndex + lastChunk.audioSamples.count, audioArray.count)
+
+        // A clip that starts after the end of the recording yields no chunks
+        options.clipTimestamps = [100, 600]
+        let emptyChunks = try await VADAudioChunker().chunkAll(
+            audioArray: audioArray,
+            maxChunkLength: maxChunkLength,
+            decodeOptions: options
+        )
+        XCTAssertTrue(emptyChunks.isEmpty)
+
+        // A negative clip start is still rejected
+        options.clipTimestamps = [-1, 20]
+        do {
+            _ = try await VADAudioChunker().chunkAll(
+                audioArray: audioArray,
+                maxChunkLength: maxChunkLength,
+                decodeOptions: options
+            )
+            XCTFail("Expected a negative clip start to throw")
+        } catch {
+            XCTAssertTrue(error is WhisperError)
+        }
+    }
+
     /// Extracts the deterministic sample-count payload emitted by
     /// `ConcurrencyTrackingWhisperKit` from a transcription result.
     private func sampleCount(from result: Result<[TranscriptionResult], Swift.Error>) throws -> Int {

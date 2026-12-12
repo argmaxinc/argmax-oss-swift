@@ -74,7 +74,10 @@ open class VADAudioChunker: AudioChunking {
         let seekClips = options.prepareSeekClips(contentFrames: audioArray.count)
 
         var chunkedAudio = [AudioChunk]()
-        for (seekClipStart, seekClipEnd) in seekClips {
+        for (seekClipStart, requestedSeekClipEnd) in seekClips {
+            // A clip may end after the audio does (e.g. `clipTimestamps: [0, 600]` on a 70s file)
+            let seekClipEnd = min(requestedSeekClipEnd, audioArray.count)
+
             // Loop through the current clip until we reach the end
             // Typically this will be the full audio file, unless seek points are explicitly provided
             var startIndex = seekClipStart
