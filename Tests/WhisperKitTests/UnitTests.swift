@@ -2720,6 +2720,50 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(wer, 0.0, "Transcripts should match with a WER of 0, found \(wer). Full diff: \(diffDescription)")
     }
 
+    /// Stock WhisperKit with the decode step replaced: the chunk with the loud burst finishes at once,
+    /// every other chunk waits until its task is cancelled and then throws CancellationError.
+    private final class WaitForCancelWhisperKit: WhisperKit {
+        let laterChunkStarted: XCTestExpectation = {
+            let expectation = XCTestExpectation(description: "a later chunk started waiting")
+            expectation.assertForOverFulfill = false
+            return expectation
+        }()
+
+        override func runTranscribeTask(
+            audioArray: [Float], decodeOptions: DecodingOptions?,
+            callback: TranscriptionCallback?, segmentCallback: SegmentDiscoveryCallback?
+        ) async throws -> [TranscriptionResult] {
+            if audioArray.contains(1) {
+                return [TranscriptionResult(text: "first", segments: [], language: "en", timings: TranscriptionTimings(), seekTime: 0)]
+            }
+            laterChunkStarted.fulfill()
+            // Only ends by cancellation: Task.sleep throws CancellationError
+            try await Task.sleep(for: .seconds(3600))
+            return []
+        }
+    }
+
+    func testCancelledVADTranscriptionThrowsInsteadOfReturningPartialResults() async throws {
+        let kit = try await WaitForCancelWhisperKit(WhisperKitConfig(verbose: false, load: false, download: false))
+        var samples = [Float](repeating: 0, count: 70 * WhisperKit.sampleRate)
+        for i in 0..<(5 * WhisperKit.sampleRate) { samples[i] = 1 }
+        for i in (35 * WhisperKit.sampleRate)..<(40 * WhisperKit.sampleRate) { samples[i] = 0.5 }
+        for i in (60 * WhisperKit.sampleRate)..<(65 * WhisperKit.sampleRate) { samples[i] = 0.5 }
+
+        let task = Task {
+            try await kit.transcribe(audioArray: samples, decodeOptions: DecodingOptions(chunkingStrategy: .vad))
+        }
+        await fulfillment(of: [kit.laterChunkStarted], timeout: 30)
+        task.cancel()
+
+        do {
+            let results = try await task.value
+            XCTFail("A cancelled transcription returned \(results.count) partial result(s)")
+        } catch is CancellationError {
+            // expected
+        }
+    }
+
     func testVADProgress() async throws {
         let pipe = try await WhisperKit(WhisperKitConfig(model: "tiny.en"))
 
