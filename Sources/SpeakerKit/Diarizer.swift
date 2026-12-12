@@ -33,6 +33,7 @@ public protocol Diarizer: Sendable {
     ///   - options: Optional diarization configuration options
     ///   - progressCallback: Optional callback for progress updates
     /// - Returns: Diarization result with speaker segments
+    /// - Throws: `CancellationError` if the calling task is cancelled. Partial results are discarded.
     func diarize(
         audioArray: [Float],
         options: (any DiarizationOptions)?,
