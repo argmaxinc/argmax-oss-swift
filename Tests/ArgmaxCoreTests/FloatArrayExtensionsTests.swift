@@ -70,6 +70,17 @@ final class FloatArrayExtensionsTests: XCTestCase {
         XCTAssertEqual(probs[2], 0)
     }
 
+    func testSoftmaxProbabilityAcrossDataTypes() throws {
+        let logits: [Float] = [2, -1, 0.5, 4, -.infinity, 3.25]
+        let reference = referenceSoftmax(logits)
+        for dataType in [MLMultiArrayDataType.float16, .float32, .double] {
+            let array = try MLMultiArray(shape: [1, 1, logits.count] as [NSNumber], dataType: dataType)
+            fill(array, with: logits)
+            XCTAssertEqual(Double(array.softmaxProbability(of: 3)), reference[3], accuracy: 1e-3, "\(dataType)")
+            XCTAssertEqual(array.softmaxProbability(of: logits.count), 0, "\(dataType)")
+        }
+    }
+
     func testLogSumExp() {
         let logits: [Float] = [2, -1, 0.5, 4, -.infinity, 3.25]
         let reference = log(logits.map { exp(Double($0)) }.reduce(0, +))

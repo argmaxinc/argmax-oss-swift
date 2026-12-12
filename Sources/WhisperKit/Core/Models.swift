@@ -1186,6 +1186,14 @@ open class WhisperTokenizerWrapper: WhisperTokenizer {
         tokenizer.convertIdToToken(id)
     }
 
+    /// The id of the first name present in the vocabulary.
+    /// An unknown name resolves to the unknown token, so only an id that maps back to the same name counts.
+    private static func firstMatchingId(for tokens: [String], in tokenizer: TokenizerWrapper) -> Int? {
+        tokens.lazy.compactMap { token in
+            tokenizer.convertTokenToId(token).flatMap { tokenizer.convertIdToToken($0) == token ? $0 : nil }
+        }.first
+    }
+
     /// Initializes a WhisperTokenizer wrapper with the provided tokenizer and optional folder location.
     ///
     /// This initializer sets up the tokenizer wrapper with special tokens and language token mappings
@@ -1206,7 +1214,7 @@ open class WhisperTokenizerWrapper: WhisperTokenizer {
             endToken: tokenizer.convertTokenToId("<|endoftext|>") ?? Self.defaultEndToken,
             englishToken: tokenizer.convertTokenToId("<|en|>") ?? Self.defaultEnglishToken,
             // Whisper large-v3 vocabularies spell it <|nospeech|>, earlier ones <|nocaptions|>
-            noSpeechToken: Self.tokenId(for: ["<|nospeech|>", "<|nocaptions|>"], in: tokenizer) ?? Self.defaultNoSpeechToken,
+            noSpeechToken: Self.firstMatchingId(for: ["<|nospeech|>", "<|nocaptions|>"], in: tokenizer) ?? Self.defaultNoSpeechToken,
             noTimestampsToken: tokenizer.convertTokenToId("<|notimestamps|>") ?? Self.defaultNoTimestampsToken,
             specialTokenBegin: tokenizer.convertTokenToId("<|endoftext|>") ?? Self.defaultSpecialTokenBegin,
             startOfPreviousToken: tokenizer.convertTokenToId("<|startofprev|>") ?? Self.defaultStartOfPreviousToken,
@@ -1224,14 +1232,6 @@ open class WhisperTokenizerWrapper: WhisperTokenizer {
                 .compactMap { tokenizer.convertTokenToId("<|\($0.value)|>") }
                 .filter { $0 > specialTokens.specialTokenBegin }
         )
-    }
-
-    /// The id of the first name in the vocabulary. An unknown name resolves to the unknown token,
-    /// so only an id that maps back to the same name counts.
-    private static func tokenId(for names: [String], in tokenizer: TokenizerWrapper) -> Int? {
-        names.lazy.compactMap { name in
-            tokenizer.convertTokenToId(name).flatMap { tokenizer.convertIdToToken($0) == name ? $0 : nil }
-        }.first
     }
 
     private func splitTokensOnUnicode(tokens: [Int]) -> (words: [String], wordTokens: [[Int]]) {
