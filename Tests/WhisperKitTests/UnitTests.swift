@@ -260,6 +260,22 @@ final class UnitTests: XCTestCase {
         }
     }
 
+    func testFallbackModelSupportForM5AndA19Devices() {
+        let config = Constants.fallbackModelSupportConfig
+        let m4Support = config.modelSupport(for: "Mac16,1")
+        let a18Support = config.modelSupport(for: "iPhone17,1")
+
+        // M5 Macs and iPads use the same support as M2, M3, M4
+        for deviceIdentifier in ["Mac17,2", "Mac17,3", "Mac17,4", "Mac17,6", "Mac17,7", "Mac17,8", "Mac17,9", "iPad17,1", "iPad17,2", "iPad17,3", "iPad17,4"] {
+            XCTAssertEqual(config.modelSupport(for: deviceIdentifier), m4Support, "Device: \(deviceIdentifier)")
+        }
+
+        // A19 iPhones and the A18 Pro MacBook Neo (`Mac17,5`) use the same support as A18
+        for deviceIdentifier in ["iPhone18,1", "iPhone18,2", "iPhone18,3", "iPhone18,4", "iPhone18,5", "Mac17,5"] {
+            XCTAssertEqual(config.modelSupport(for: deviceIdentifier), a18Support, "Device: \(deviceIdentifier)")
+        }
+    }
+
     func testModelSupportConfigFetch() async throws {
         // Make sure remote repo config loads successfully from HF
         let modelRepoConfig = await WhisperKit.fetchModelSupportConfig()
@@ -1927,6 +1943,22 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(resultFull.segments.first?.end, resultSeek.segments.first?.end, "Segments should have the same end time")
     }
 
+    func testShortAudioNotDropped() async throws {
+        let config = WhisperKitConfig(model: "tiny", verbose: true, logLevel: .debug, load: true)
+        let whisperKit = try await WhisperKit(config)
+        let audioPath = try XCTUnwrap(Bundle.current(for: self).path(forResource: "jfk", ofType: "wav"))
+        let audio = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioPath)
+
+        // "And so my" at 0.3s, shorter than the default 1s windowClipTime
+        let start = Int(0.3 * Float(WhisperKit.sampleRate))
+        let shortClip = Array(audio[start..<(start + Int(0.9 * Float(WhisperKit.sampleRate)))])
+
+        let results = try await whisperKit.transcribe(audioArray: shortClip, decodeOptions: DecodingOptions(skipSpecialTokens: true))
+        let text = results.map(\.text).joined()
+        XCTAssertFalse(results.flatMap(\.segments).isEmpty, "A clip no longer than windowClipTime should still be decoded")
+        XCTAssertTrue(text.normalized.contains("so my"), "Unexpected transcription: \(text)")
+    }
+
     func testPromptTokens() async throws {
         let config = WhisperKitConfig(model: "tiny", verbose: true, logLevel: .debug, load: true)
         let whisperKit = try await WhisperKit(config)
@@ -2283,6 +2315,57 @@ final class UnitTests: XCTestCase {
         let testArray = ["model1", "model2", "model1", "model3", "model2"]
         let uniqueArray = testArray.orderedSet
         XCTAssertEqual(uniqueArray, ["model1", "model2", "model3"], "Ordered set should contain unique elements in order")
+    }
+
+    // MARK: - TokenSampler Tests
+
+    func testGreedySamplerPicksArgmax() async throws {
+        let values: [FloatType] = [0.5, 2.25, -1, 2, -FloatType.infinity]
+        let logits = try MLMultiArray.logits(values)
+        let sampler = GreedyTokenSampler(temperature: 0, eotToken: 4, decodingOptions: DecodingOptions())
+        let result = await sampler.update(tokens: [7], logits: logits, logProbs: [-0.5])
+
+        XCTAssertEqual(result.tokens, [7, 1])
+        XCTAssertEqual(result.logProbs[0], -0.5)
+        XCTAssertEqual(result.logProbs[1], expectedLogProb(of: 1, in: values), accuracy: 1e-5)
+        XCTAssertFalse(result.completed)
+    }
+
+    func testTemperatureSamplerKeepsDominantToken() async throws {
+        // A scaled gap of 18 leaves the other candidates near 1e-8, below Float32 resolution next to 1
+        var values = [FloatType](repeating: 0, count: 8)
+        values[3] = 3.6
+        let logits = try MLMultiArray.logits(values)
+        let sampler = GreedyTokenSampler(temperature: 0.2, eotToken: 7, decodingOptions: DecodingOptions())
+
+        for _ in 0..<200 {
+            let result = await sampler.update(tokens: [], logits: logits, logProbs: [])
+            XCTAssertEqual(result.tokens, [3])
+            XCTAssertEqual(result.logProbs[0], 0, accuracy: 1e-6)
+        }
+    }
+
+    func testTemperatureSamplerDrawsFromTopK() async throws {
+        let values: [FloatType] = [0, 4, 1, 4, 0.5]
+        let logits = try MLMultiArray.logits(values)
+        let sampler = GreedyTokenSampler(temperature: 1, eotToken: 0, decodingOptions: DecodingOptions(topK: 2))
+
+        var sampled = Set<Int>()
+        for _ in 0..<200 {
+            let result = await sampler.update(tokens: [], logits: logits, logProbs: [])
+            let token = try XCTUnwrap(result.tokens.first)
+            XCTAssertTrue([1, 3].contains(token))
+            XCTAssertEqual(result.logProbs[0], expectedLogProb(of: token, in: values), accuracy: 1e-5)
+            sampled.insert(token)
+        }
+        XCTAssertEqual(sampled, [1, 3])
+    }
+
+    private func expectedLogProb(of token: Int, in logits: [FloatType]) -> Float {
+        let values = logits.map { Double(Float($0)) }
+        let maximum = values.max()!
+        let logSumExp = maximum + log(values.map { exp($0 - maximum) }.reduce(0, +))
+        return Float(values[token] - logSumExp)
     }
 
     // MARK: - LogitsFilter Tests
@@ -3076,6 +3159,31 @@ final class UnitTests: XCTestCase {
             XCTAssertEqual(wordTiming.start, expectedWordTiming.start, accuracy: 0.5, "Start time difference for word '\(wordTiming.word)' should be within +/- 0.1 seconds (expected: \(expectedWordTiming.start), actual: \(wordTiming.start))")
 
             XCTAssertEqual(wordTiming.end, expectedWordTiming.end, accuracy: 0.5, "End time difference for word '\(wordTiming.word)' should be within +/- 0.1 seconds (expected: \(expectedWordTiming.end), actual: \(wordTiming.end))")
+        }
+    }
+
+    func testPromptTokensKeepWordTimestamps() async throws {
+        // A prompt is prefilled ahead of <|startoftranscript|>, and word timings are read from
+        // alignment rows indexed from that token, so a prompt must not move the words in time.
+        let promptless = try await XCTUnwrapAsync(
+            await transcribe(with: .tiny, options: DecodingOptions(wordTimestamps: true)),
+            "Failed to transcribe"
+        )
+        let promptlessWords = promptless.segments.compactMap { $0.words }.flatMap { $0 }
+        XCTAssertFalse(promptlessWords.isEmpty, "Promptless run should produce word timings")
+
+        let tokenizer = try await ModelUtilities.loadTokenizer(for: .tiny)
+        let promptTokens = tokenizer.encode(text: " Wexford Ballymore Kilcullen")
+        let prompted = try await XCTUnwrapAsync(
+            await transcribe(with: .tiny, options: DecodingOptions(wordTimestamps: true, promptTokens: promptTokens)),
+            "Failed to transcribe"
+        )
+        let promptedWords = prompted.segments.compactMap { $0.words }.flatMap { $0 }
+
+        XCTAssertEqual(promptedWords.map { $0.word.normalized }, promptlessWords.map { $0.word.normalized }, "Prompt should not change the words")
+        for (promptedWord, promptlessWord) in zip(promptedWords, promptlessWords) {
+            XCTAssertEqual(promptedWord.start, promptlessWord.start, accuracy: 1.0, "Start of '\(promptedWord.word)' moved under a prompt (promptless: \(promptlessWord.start), prompted: \(promptedWord.start))")
+            XCTAssertEqual(promptedWord.end, promptlessWord.end, accuracy: 1.0, "End of '\(promptedWord.word)' moved under a prompt (promptless: \(promptlessWord.end), prompted: \(promptedWord.end))")
         }
     }
 
