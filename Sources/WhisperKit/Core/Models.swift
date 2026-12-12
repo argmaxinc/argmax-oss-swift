@@ -365,8 +365,10 @@ public extension DecodingFallback {
         // NOTE: order matters here
         if isFirstTokenLogProbTooLow {
             self.init(needsFallback: true, fallbackReason: "firstTokenLogProbThreshold")
-        } else if let threshold = options.noSpeechThreshold, noSpeechProb > threshold {
-            // silence detected
+        } else if let threshold = options.noSpeechThreshold, noSpeechProb > threshold,
+                  let logProbThreshold = options.logProbThreshold, avgLogProb < logProbThreshold
+        {
+            // silence detected: likely no speech and a low-confidence decode, as in OpenAI Whisper
             self.init(needsFallback: false, fallbackReason: "silence")
         } else if let threshold = options.compressionRatioThreshold, compressionRatio > threshold {
             // too repetitive
@@ -1184,6 +1186,14 @@ open class WhisperTokenizerWrapper: WhisperTokenizer {
         tokenizer.convertIdToToken(id)
     }
 
+    /// The id of the first name present in the vocabulary.
+    /// An unknown name resolves to the unknown token, so only an id that maps back to the same name counts.
+    private static func firstMatchingId(for tokens: [String], in tokenizer: TokenizerWrapper) -> Int? {
+        tokens.lazy.compactMap { token in
+            tokenizer.convertTokenToId(token).flatMap { tokenizer.convertIdToToken($0) == token ? $0 : nil }
+        }.first
+    }
+
     /// Initializes a WhisperTokenizer wrapper with the provided tokenizer and optional folder location.
     ///
     /// This initializer sets up the tokenizer wrapper with special tokens and language token mappings
@@ -1203,7 +1213,8 @@ open class WhisperTokenizerWrapper: WhisperTokenizer {
         let specialTokens = SpecialTokens(
             endToken: tokenizer.convertTokenToId("<|endoftext|>") ?? Self.defaultEndToken,
             englishToken: tokenizer.convertTokenToId("<|en|>") ?? Self.defaultEnglishToken,
-            noSpeechToken: tokenizer.convertTokenToId("<|nospeech|>") ?? Self.defaultNoSpeechToken,
+            // Whisper large-v3 vocabularies spell it <|nospeech|>, earlier ones <|nocaptions|>
+            noSpeechToken: Self.firstMatchingId(for: ["<|nospeech|>", "<|nocaptions|>"], in: tokenizer) ?? Self.defaultNoSpeechToken,
             noTimestampsToken: tokenizer.convertTokenToId("<|notimestamps|>") ?? Self.defaultNoTimestampsToken,
             specialTokenBegin: tokenizer.convertTokenToId("<|endoftext|>") ?? Self.defaultSpecialTokenBegin,
             startOfPreviousToken: tokenizer.convertTokenToId("<|startofprev|>") ?? Self.defaultStartOfPreviousToken,

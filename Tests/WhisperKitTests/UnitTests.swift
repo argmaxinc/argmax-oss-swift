@@ -1081,6 +1081,34 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(fallback4.fallbackReason, "logProbThreshold")
         XCTAssertTrue(fallback4.needsFallback)
 
+        // A confident decode is not silence, so a repetitive one still falls back
+        let fallback5 = try XCTUnwrap(
+            DecodingFallback(
+                options: DecodingOptions(compressionRatioThreshold: 2.4, logProbThreshold: -1.0, noSpeechThreshold: 0.6),
+                isFirstTokenLogProbTooLow: false,
+                noSpeechProb: 0.9,
+                compressionRatio: 3.0,
+                avgLogProb: -0.5
+            )
+        )
+
+        XCTAssertEqual(fallback5.fallbackReason, "compressionRatioThreshold")
+        XCTAssertTrue(fallback5.needsFallback)
+
+        // Without a log probability threshold no decode counts as low confidence, so it is not silence
+        let fallback6 = try XCTUnwrap(
+            DecodingFallback(
+                options: DecodingOptions(compressionRatioThreshold: 2.4, logProbThreshold: nil, noSpeechThreshold: 0.6),
+                isFirstTokenLogProbTooLow: false,
+                noSpeechProb: 0.9,
+                compressionRatio: 3.0,
+                avgLogProb: -2.0
+            )
+        )
+
+        XCTAssertEqual(fallback6.fallbackReason, "compressionRatioThreshold")
+        XCTAssertTrue(fallback6.needsFallback)
+
         XCTAssertNil(
             DecodingFallback(
                 options: DecodingOptions(compressionRatioThreshold: 0.0, logProbThreshold: 0.0, noSpeechThreshold: 0.0),
@@ -1879,6 +1907,77 @@ final class UnitTests: XCTestCase {
         XCTAssertTrue(segment.tokens.contains(tokenizer.specialTokens.noSpeechToken))
     }
 
+    func testNoSpeechProbabilityIsReadAtStartOfTranscript() async throws {
+        // The prompt before <|startoftranscript|> moves it from index 0 to index 3
+        for promptTokens in [nil, [200, 201]] as [[Int]?] {
+            let (decoder, inputs, sampler, encoderOutput, options) = try await MockTextDecoder.makePromptDecodingContext(promptTokens: promptTokens)
+            let specialTokens = decoder.tokenizer!.specialTokens
+            let sotIndex = try XCTUnwrap(inputs.initialPrompt.firstIndex(of: specialTokens.startOfTranscriptToken))
+
+            // Only the step that reads <|startoftranscript|> favors the no-speech token
+            decoder.script = inputs.initialPrompt.indices.map {
+                MockTextDecoder.Prediction(token: $0 == sotIndex ? specialTokens.noSpeechToken : 100, confident: true)
+            } + [MockTextDecoder.Prediction(token: specialTokens.endToken, confident: true)]
+
+            let result = try await decoder.decodeText(from: encoderOutput, using: inputs, sampler: sampler, options: options)
+
+            // The mock logits are 10 for the predicted token and 0 for the other 1023 tokens
+            let expected = exp(Float(10)) / (exp(Float(10)) + 1023)
+            XCTAssertEqual(result.noSpeechProb, expected, accuracy: 1e-3, "SOT at index \(sotIndex)")
+        }
+    }
+
+    func testNoSpeechThresholdSkipsSilentWindows() async throws {
+        let config = WhisperKitConfig(model: "tiny", verbose: true, logLevel: .debug)
+        let whisperKit = try await WhisperKit(config)
+        let silence = [Float](repeating: 0.0, count: 30 * 16000)
+        let audioFilePath = try XCTUnwrap(Bundle.current(for: self).path(forResource: "jfk", ofType: "wav"), "Audio file not found")
+        let speech = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioFilePath)
+
+        // No fallback, so each window is decoded once and the runs are deterministic
+        func segments(_ audio: [Float], noSpeechThreshold: Float?, logProbThreshold: Float? = 0) async throws -> [TranscriptionSegment] {
+            let options = DecodingOptions(temperatureFallbackCount: 0, logProbThreshold: logProbThreshold, noSpeechThreshold: noSpeechThreshold)
+            return try await whisperKit.transcribe(audioArray: audio, decodeOptions: options).flatMap(\.segments)
+        }
+
+        let unfilteredSilence = try await segments(silence, noSpeechThreshold: nil)
+        let unfilteredSpeech = try await segments(speech, noSpeechThreshold: nil)
+        let silenceProb = try XCTUnwrap(unfilteredSilence.first).noSpeechProb
+        let speechProb = try XCTUnwrap(unfilteredSpeech.first).noSpeechProb
+        // tiny predates large-v3 and spells the token <|nocaptions|>
+        let tokenizer = try XCTUnwrap(whisperKit.tokenizer, "Tokenizer not available")
+        XCTAssertEqual(tokenizer.convertIdToToken(tokenizer.specialTokens.noSpeechToken), "<|nocaptions|>")
+        XCTAssertGreaterThan(silenceProb, 0.6)
+        XCTAssertLessThan(speechProb, 0.2)
+
+        // logProbThreshold 0 marks every decode as low confidence, so only the no-speech threshold decides
+        for (threshold, keepsSpeech, keepsSilence) in [
+            (speechProb / 2, false, false),
+            ((speechProb + silenceProb) / 2, true, false),
+            ((silenceProb + 1) / 2, true, true),
+        ] {
+            let speechSegments = try await segments(speech, noSpeechThreshold: threshold)
+            let silenceSegments = try await segments(silence, noSpeechThreshold: threshold)
+            XCTAssertEqual(!speechSegments.isEmpty, keepsSpeech, "Speech window with threshold \(threshold)")
+            XCTAssertEqual(!silenceSegments.isEmpty, keepsSilence, "Silent window with threshold \(threshold)")
+        }
+
+        // A confident decode keeps the window, even above the no-speech threshold
+        let confidentSegments = try await segments(silence, noSpeechThreshold: silenceProb / 2, logProbThreshold: -100)
+        XCTAssertFalse(confidentSegments.isEmpty)
+
+        // A low-confidence decode of a silent window is skipped without a retry at a higher temperature
+        func fallbacks(noSpeechThreshold: Float?) async throws -> Double {
+            let options = DecodingOptions(temperatureFallbackCount: 1, logProbThreshold: 0, noSpeechThreshold: noSpeechThreshold)
+            let result = try await whisperKit.transcribe(audioArray: silence, decodeOptions: options)
+            return try XCTUnwrap(result.first).timings.totalDecodingFallbacks
+        }
+        let skippedFallbacks = try await fallbacks(noSpeechThreshold: silenceProb / 2)
+        let keptFallbacks = try await fallbacks(noSpeechThreshold: nil)
+        XCTAssertEqual(skippedFallbacks, 0)
+        XCTAssertEqual(keptFallbacks, 1)
+    }
+
     func testTemperatureIncrement() async throws {
         let config = WhisperKitConfig(model: "tiny", verbose: true, logLevel: .debug)
         let whisperKit = try await WhisperKit(config)
@@ -1895,7 +1994,9 @@ final class UnitTests: XCTestCase {
             temperatureIncrementOnFallback: temperatureIncrement,
             temperatureFallbackCount: fallbackCount,
             usePrefillPrompt: false,
-            logProbThreshold: 0
+            logProbThreshold: 0,
+            // Noise is likely no speech, which would skip the window instead of falling back
+            noSpeechThreshold: nil
         )
 
         // Perform transcription
