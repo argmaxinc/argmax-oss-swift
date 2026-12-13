@@ -37,179 +37,33 @@ open class GreedyTokenSampler: TokenSampling {
         self.decodingOptions = decodingOptions
     }
 
-    #if canImport(CoreML.MLState)
-    @available(macOS 15, iOS 18, watchOS 11, visionOS 2, *)
-    private func sampleWithMLTensor(logits: MLMultiArray) async -> (token: Int, logprob: Float) {
-        // Use MLTensor operations if available for sampling
-        // Reference: https://github.com/huggingface/swift-transformers/blob/preview/Sources/Generation/Decoders.swift
-        var logitsTensor = MLTensor(MLShapedArray<FloatType>(logits)).cast(to: Float.self)
-        var nextTokenTensor: MLTensor
-        var nextLogprobTensor: MLTensor
+    private func sample(logits: MLMultiArray) -> (token: Int, logprob: Float) {
+        var scores = logits.toFloatArray()
+        if temperature != 0 {
+            scores = vDSP.divide(scores, Float(temperature))
+        }
+        let probs = scores.softmax()
 
-        if temperature != 0.0 {
-            // Scale logits by temperature if > 0
-            logitsTensor = logitsTensor / temperature
+        guard temperature != 0 else {
+            let token = Int(vDSP.indexOfMaximum(scores).0)
+            return (token, log(probs[token]))
         }
 
-        // Always softmax once
-        let softmaxScores = logitsTensor.softmax(alongAxis: -1)
-
-        if temperature != 0.0 {
-            // top-k multinomial sampling
-            let (topKProbs, topKIndices) = softmaxScores.topK(decodingOptions.topK)
-
-            let rnd = topKProbs.sum() * Float.random(in: 0..<1)
-            var accumTopKProbs = topKProbs.cumulativeSum(alongAxis: -1)
-            accumTopKProbs += (accumTopKProbs .< rnd) * 100.0
-            let topKIndex = accumTopKProbs.argsort()[..., 0]
-
-            nextTokenTensor = topKIndices.gathering(
-                atIndices: topKIndex,
-                alongAxis: topKIndices.rank - 1
-            )
-            nextLogprobTensor = topKProbs.gathering(
-                atIndices: topKIndex,
-                alongAxis: topKIndices.rank - 1
-            ).log()
-        } else {
-            nextTokenTensor = logitsTensor.argmax(alongAxis: -1)
-            nextLogprobTensor = softmaxScores.gathering(atIndices: nextTokenTensor, alongAxis: -1).log()
-        }
-
-        return (
-            token: await nextTokenTensor.toIntArray()[0],
-            logprob: await nextLogprobTensor.toFloatArray()[0]
-        )
-    }
-    #endif
-
-    private func sampleWithBNNS(logits: MLMultiArray) -> (token: Int, logprob: Float) {
-        // TODO: BNNS operations here are deprecated, replace with vDSP or MLX
-        var softmaxOutput: BNNSNDArrayDescriptor?
-        var argmaxOutput: BNNSNDArrayDescriptor?
-        var softmaxInput: BNNSNDArrayDescriptor?
-        var softmaxInputNeedsDeallocate = false
-
-        var nextToken: Int?
-
-        do {
-            let logitsRawPointer = UnsafeMutableRawBufferPointer(
-                start: logits.dataPointer,
-                count: logits.count * MemoryLayout<FloatType>.stride
-            )
-
-            let logitsDescriptor = BNNSNDArrayDescriptor(
-                data: logitsRawPointer,
-                scalarType: FloatType.self,
-                shape: .vector(logits.count, stride: 1)
-            )!
-
-            softmaxInput = logitsDescriptor
-
-            // Scale logits by temperature if > 0
-            if temperature != 0.0 {
-                let scaledLogits = BNNSNDArrayDescriptor.allocateUninitialized(
-                    scalarType: FloatType.self,
-                    shape: .vector(logits.count, stride: 1)
-                )
-
-                try! BNNS.applyActivation(
-                    activation: BNNS.ActivationFunction.linear(alpha: Float(1 / temperature)),
-                    input: logitsDescriptor,
-                    output: scaledLogits,
-                    batchSize: 1
-                )
-
-                softmaxInput = scaledLogits
-                softmaxInputNeedsDeallocate = true
+        // Multinomial sample from the top-k probabilities
+        let bestIndices = probs.topKIndices(max(decodingOptions.topK, 1))
+        let bestValues = bestIndices.map { probs[$0] }
+        let sumOfBest = bestValues.reduce(0, +)
+        let threshold = sumOfBest * Float.random(in: 0..<1)
+        var accumulator: Float = 0
+        var token = bestIndices[0]
+        for (index, value) in zip(bestIndices, bestValues) {
+            accumulator += value
+            if threshold < accumulator {
+                token = index
+                break
             }
-
-            // Always softmax once
-            softmaxOutput = BNNSNDArrayDescriptor.allocateUninitialized(
-                scalarType: Float.self,
-                shape: .vector(logits.count, stride: 1)
-            )
-
-            try BNNS.applyActivation(
-                activation: BNNS.ActivationFunction.softmax,
-                input: softmaxInput!,
-                output: softmaxOutput!,
-                batchSize: 1
-            )
-
-            if temperature != 0.0 {
-                // top-k multinomial sampling
-                let k = decodingOptions.topK
-                let bestValues = BNNSNDArrayDescriptor.allocateUninitialized(
-                    scalarType: Float.self,
-                    shape: .vector(k, stride: 1)
-                )
-                let bestIndices = BNNSNDArrayDescriptor.allocateUninitialized(
-                    scalarType: Int32.self,
-                    shape: .vector(k, stride: 1)
-                )
-
-                try! BNNS.applyTopK(
-                    k: k,
-                    input: softmaxOutput!,
-                    bestValues: bestValues,
-                    bestIndices: bestIndices,
-                    axis: 0,
-                    batchSize: 1
-                )
-
-                let bestValuesResult = bestValues.makeArray(of: Float.self)!
-                let bestIndicesResult = bestIndices.makeArray(of: Int32.self)!
-
-                bestValues.deallocate()
-                bestIndices.deallocate()
-
-                // multinomial sample from top-k
-                let sumOfbestIndicesResult = bestValuesResult.reduce(0, +)
-                let rnd = Float.random(in: 0..<sumOfbestIndicesResult)
-                var accumulator = Float(0.0)
-                var chosenIndex = 0
-                for i in 0..<bestValuesResult.count {
-                    accumulator += bestValuesResult[i]
-                    if rnd < accumulator {
-                        chosenIndex = i
-                        break
-                    }
-                }
-
-                nextToken = Int(bestIndicesResult[chosenIndex])
-            } else {
-                argmaxOutput = BNNSNDArrayDescriptor.allocateUninitialized(
-                    scalarType: Float.self,
-                    shape: .vector(1, stride: 1)
-                )
-
-                try! BNNS.applyReduction(
-                    BNNS.ReductionFunction.argMax,
-                    input: logitsDescriptor,
-                    output: argmaxOutput!,
-                    weights: nil
-                )
-
-                let argmaxResult = argmaxOutput!.makeArray(of: Float.self)!
-
-                nextToken = Int(argmaxResult[0])
-            }
-        } catch {
-            Logging.error("Sampling error: \(error)")
         }
-
-        // Log of softmax probability of chosen token
-        let softmaxResult = softmaxOutput!.makeArray(of: Float.self)!
-        let nextLogprob = log(Float(softmaxResult[nextToken!]))
-        // Deallocations
-        softmaxOutput?.deallocate()
-        argmaxOutput?.deallocate()
-        if softmaxInputNeedsDeallocate {
-            softmaxInput?.deallocate()
-        }
-
-        return (token: nextToken!, logprob: nextLogprob)
+        return (token, log(probs[token]))
     }
 
     public func update(tokens: [Int], logits: MLMultiArray, logProbs: [Float]) async -> SamplingResult {
@@ -217,16 +71,7 @@ open class GreedyTokenSampler: TokenSampling {
         var nextLogprobs = logProbs
         var completed = false
 
-        var result: (token: Int, logprob: Float)
-        #if canImport(CoreML.MLState)
-        if #available(macOS 15.0, iOS 18.0, watchOS 11.0, visionOS 2.0, *) {
-            result = await sampleWithMLTensor(logits: logits)
-        } else {
-            result = sampleWithBNNS(logits: logits)
-        }
-        #else
-        result = sampleWithBNNS(logits: logits)
-        #endif
+        let result = sample(logits: logits)
 
         nextTokens = tokens + [result.token]
         nextLogprobs = logProbs + [result.logprob]
