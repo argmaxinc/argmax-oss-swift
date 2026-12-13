@@ -298,6 +298,10 @@ open class AudioProcessor: NSObject, AudioProcessing {
             endFrame = AVAudioFramePosition(audioFile.length)
         }
 
+        guard startFrame >= 0, endFrame >= startFrame else {
+            throw WhisperError.loadAudioFailed("Invalid time range \(startTime ?? 0)s to \(endTime.map { "\($0)s" } ?? "end") for audio of \(Double(audioFile.length) / sampleRate)s")
+        }
+
         let frameCount = AVAudioFrameCount(endFrame - startFrame)
 
         // Seek to the start frame
