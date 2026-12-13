@@ -1078,8 +1078,10 @@ open class WhisperKit {
 
                 transcribeResults = updatedTranscriptionResults
 
+                // Throw if all chunks failed
                 if case let .failure(firstError)? = chunkedResults.first,
                    chunkedResults.dropFirst().allSatisfy({ (try? $0.get()) == nil }) {
+                    // Report first chunk's error to caller, others logged above
                     throw firstError
                 }
             default:
