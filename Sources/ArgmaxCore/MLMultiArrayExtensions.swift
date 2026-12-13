@@ -154,6 +154,13 @@ package extension MLMultiArray {
         }
     }
 
+    /// Softmax probability of one element over a flat array of scores.
+    func softmaxProbability(of index: Int) -> Float {
+        let values = toFloatArray()
+        guard values.indices.contains(index) else { return 0 }
+        return values.softmax()[index]
+    }
+
     /// True when the elements sit back to back in row-major order with no padding.
     /// Dimensions of length 1 are skipped, since their stride never moves through memory.
     private var isRowMajorContiguous: Bool {

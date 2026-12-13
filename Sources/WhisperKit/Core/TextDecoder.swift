@@ -586,6 +586,7 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
         Logging.debug("Running main loop for a maximum of \(loopCount) iterations")
         var hasAlignment = false
         var isFirstTokenLogProbTooLow = false
+        var noSpeechProb: Float = 0
         let windowUUID = UUID()
         await earlyStopActor.set(false, for: windowUUID)
 
@@ -654,6 +655,11 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
             // MARK: Non-inference
 
             let nonInferenceStartTime = Date()
+
+            // As in OpenAI Whisper, read the no-speech probability from the unfiltered logits after the start-of-transcript token
+            if tokenIndex < initialPromptIndex, nextToken == tokenizer.specialTokens.startOfTranscriptToken {
+                noSpeechProb = logits.softmaxProbability(of: tokenizer.specialTokens.noSpeechToken)
+            }
 
             // Update predicted token as current
             for filter in logitsFilters {
@@ -822,8 +828,6 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
             // Convert Float16 temperature to Float with 3 decimal places
             temperature = Float(sampler.temperature).rounded(3)
         }
-
-        let noSpeechProb: Float = 0 // TODO: implement no speech prob
 
         // If language is still nil here, check language can be inferred from tokens
         var language = options.language ?? Constants.defaultLanguageCode
