@@ -61,6 +61,7 @@ open class SpeakerKit: @unchecked Sendable {
     ///   - options: Diarization options. Nil uses the defaults.
     ///   - progressCallback: Optional callback for progress updates.
     /// - Returns: Labeled speaker segments with timings.
+    /// - Throws: `CancellationError` if the calling task is cancelled. Partial results are discarded.
     open func diarize(
         audioArray: [Float],
         options: (any DiarizationOptions)? = nil,
