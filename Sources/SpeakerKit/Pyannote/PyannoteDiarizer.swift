@@ -185,6 +185,12 @@ actor PyannoteDiarizerActor {
                 self.timings.numberOfEmbedderWorkers = embedderWorkerCount
 
                 let (outputStream, outputContinuation) = AsyncStream.makeStream(of: SpeakerSegmenterOutput.self)
+                // One output in inference per segmenter worker and one in use per embedder worker. More would only
+                // wait in the stream, and the waiting outputs made peak memory grow with the audio length.
+                // Without embedder workers nothing would release a slot, so there is no limit then.
+                let outputSlots = embedderWorkerCount > 0
+                    ? SegmenterOutputSlots(limit: segmenterModel.concurrentWorkers + embedderWorkerCount)
+                    : nil
 
                 try await withThrowingTaskGroup(of: Void.self) { group in
                     for _ in 0..<embedderWorkerCount {
@@ -198,6 +204,7 @@ actor PyannoteDiarizerActor {
                                 } catch {
                                     Logging.error("[PyannoteDiarizer] Error processing embeddings: \(error)")
                                 }
+                                await outputSlots?.release()
                                 let elapsed = (CFAbsoluteTimeGetCurrent() - startTime) * 1_000
                                 await counter.add(time: elapsed)
 
@@ -211,7 +218,7 @@ actor PyannoteDiarizerActor {
 
                     group.addTask {
                         let segmenterStart = CFAbsoluteTimeGetCurrent()
-                        try await segmenterModel.predict(audioArray: audioClip, outputContinuation: outputContinuation)
+                        try await segmenterModel.predict(audioArray: audioClip, outputContinuation: outputContinuation, outputSlots: outputSlots)
                         await counter.addSegmenterTime((CFAbsoluteTimeGetCurrent() - segmenterStart) * 1_000)
                     }
 
