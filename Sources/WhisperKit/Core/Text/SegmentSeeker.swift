@@ -73,6 +73,12 @@ open class SegmentSeeker: SegmentSeeking {
             }
         }
 
+        // Timestamp tokens can point into the zero padding of a partial window.
+        let windowEnd = Float(currentSeek + segmentSize) / Float(sampleRate)
+        func timestamp(_ token: Int) -> Float {
+            min(timeOffset + Float(token - timeToken) * secondsPerTimeToken, windowEnd)
+        }
+
         var currentSegments: [TranscriptionSegment] = []
 
         // loop through all consecutive timestamps and turn them into `TranscriptionSegments`
@@ -112,9 +118,6 @@ open class SegmentSeeker: SegmentSeeking {
                 let slicedTokenLogProbs = Array(currentLogProbs[lastSliceStart..<currentSliceEnd])
                 let timestampTokens = slicedTokens.filter { $0 >= timeToken }
 
-                let startTimestampSeconds = Float(timestampTokens.first! - timeToken) * secondsPerTimeToken
-                let endTimestampSeconds = Float(timestampTokens.last! - timeToken) * secondsPerTimeToken
-
                 // Decode segment text
                 let wordTokens = slicedTokens.filter { $0 < tokenizer.specialTokens.specialTokenBegin }
                 let slicedTextTokens = options.skipSpecialTokens ? wordTokens : slicedTokens
@@ -123,8 +126,8 @@ open class SegmentSeeker: SegmentSeeking {
                 let newSegment = TranscriptionSegment(
                     id: allSegmentsCount + currentSegments.count,
                     seek: seek,
-                    start: timeOffset + startTimestampSeconds,
-                    end: timeOffset + endTimestampSeconds,
+                    start: timestamp(timestampTokens.first!),
+                    end: timestamp(timestampTokens.last!),
                     text: sliceText,
                     tokens: slicedTokens,
                     tokenLogProbs: slicedTokenLogProbs,
@@ -142,22 +145,13 @@ open class SegmentSeeker: SegmentSeeking {
                 let lastTimestampToken = currentTokens[lastSliceStart - (singleTimestampEnding ? 1 : 0)] - timeToken
                 let lastTimestampSeconds = Float(lastTimestampToken) * secondsPerTimeToken
                 let lastTimestampSamples = Int(lastTimestampSeconds * Float(sampleRate))
-                seek += lastTimestampSamples
+                seek += min(lastTimestampSamples, segmentSize)
             } else {
                 seek += segmentSize
             }
         } else {
-            // Model is not giving any consecutive timestamps, so lump all the current tokens together
-            var durationSeconds = Float(segmentSize) / Float(sampleRate)
-
-            // Find any timestamp that is not 0.00
-            let timestampTokens = currentTokens.filter { $0 > timeToken }
-
-            // If there are no consecutive timestamps at all, check if there is at least one timestamp at the end
-            // If there is at least one, use that to record a more accurate end time
-            if !timestampTokens.isEmpty, let lastTimestamp = timestampTokens.last {
-                durationSeconds = Float(lastTimestamp - timeToken) * secondsPerTimeToken
-            }
+            // Without a nonzero timestamp, the single segment covers the whole window.
+            let end = currentTokens.last(where: { $0 > timeToken }).map(timestamp) ?? windowEnd
 
             // Decode segment text
             let wordTokens = decodingResult.tokens.filter { $0 < tokenizer.specialTokens.specialTokenBegin }
@@ -168,7 +162,7 @@ open class SegmentSeeker: SegmentSeeking {
                 id: allSegmentsCount + currentSegments.count,
                 seek: seek,
                 start: timeOffset,
-                end: timeOffset + durationSeconds,
+                end: end,
                 text: segmentText,
                 tokens: decodingResult.tokens,
                 tokenLogProbs: decodingResult.tokenLogProbs,
@@ -181,8 +175,7 @@ open class SegmentSeeker: SegmentSeeking {
 
             // Model has told us there is no more speech in this segment, move on to next
             seek += segmentSize
-            // TODO: use this logic instead once we handle no speech
-            // seek += Int(durationSeconds * Float(sampleRate))
+            // TODO: Seek to the last timestamp once we handle no speech.
         }
 
         return (seek, currentSegments)
