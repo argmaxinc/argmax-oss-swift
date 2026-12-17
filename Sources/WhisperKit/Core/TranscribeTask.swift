@@ -199,11 +199,12 @@ open class TranscribeTask {
 
                 // Optionally add word timestamps
                 if options.wordTimestamps,
+                   let segments = currentSegments,
                    let alignmentWeights = decodingResult.cache?.alignmentWeights
                 {
                     let wordTimestampsStart = Date()
                     currentSegments = try segmentSeeker.addWordTimestamps(
-                        segments: currentSegments ?? [],
+                        segments: segments,
                         alignmentWeights: alignmentWeights,
                         tokenizer: tokenizer,
                         seek: previousSeek,
@@ -236,11 +237,21 @@ open class TranscribeTask {
                     }
                 }
                 
+                // If seek did not advance, move it to the end of this window to prevent an infinite loop
+                if seek == windowSeek {
+                    seek += segmentSize
+                }
+
                 // Prevent seek from exceeding previousSeek + maxWindowSeek if provided
                 if let maxWindowSeek = options.maxWindowSeek {
                     let maxSeekOffset = previousSeek + maxWindowSeek
                     seek = min(seek, maxSeekOffset)
                 }
+
+                // Reset cache for next window (full context, not sampleLength)
+                decoderInputs.reset(
+                    maxTokenContext: Constants.maxTokenContext
+                )
 
                 guard let currentSegments else {
                     // No current segment found, skip to next window
@@ -270,11 +281,6 @@ open class TranscribeTask {
 
                 timings.decodingWindowing += Date().timeIntervalSince(windowingStart)
                 timings.totalDecodingWindows += 1
-
-                // Reset cache for next window (full context, not sampleLength)
-                decoderInputs.reset(
-                    maxTokenContext: Constants.maxTokenContext
-                )
 
                 // Update the progress
                 let clipProgress = min(seek, seekClipEnd) - seekClipStart
@@ -341,6 +347,10 @@ open class TranscribeTask {
             let tokenSampler = GreedyTokenSampler(temperature: temp, eotToken: tokenizer.specialTokens.endToken, decodingOptions: options)
 
             var currentDecodingOptions = options
+            if i == temperatures.count - 1 {
+                // Last temperature fallback, ignore firstTokenLogProbThreshold to allow sampling to continue
+                currentDecodingOptions.firstTokenLogProbThreshold = nil
+            }
             // For a multilingual model, if language is not passed and detectLanguage is true, detect language and set in options
             if textDecoder.isModelMultilingual, options.language == nil, options.detectLanguage {
                 let languageDecodingResult: DecodingResult? = try? await textDecoder.detectLanguage(

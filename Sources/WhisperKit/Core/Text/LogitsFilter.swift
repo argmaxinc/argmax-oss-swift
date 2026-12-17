@@ -115,17 +115,15 @@ open class TimestampRulesFilter: LogitsFiltering {
             }
         }
 
-        // TODO: Allow model to predict initial timestamp
-        // Currently initial timestamp is forced to <|0.00|> every time
-//       if tokens.count == sampleBegin {
-//           // suppress generating non-timestamp tokens at the beginning
-//           logits.fillLastDimension(indexes: 0..<specialTokens.timeTokenBegin, with: -FloatType.infinity)
-//           if let maxInitialTimestampIndex {
-//               // apply the `maxInitialTimestamp` option
-//               let lastAllowed = specialTokens.timeTokenBegin + maxInitialTimestampIndex + 1
-//               logits.fillLastDimension(indexes: lastAllowed..<logits.count, with: -FloatType.infinity)
-//           }
-//       }
+        // Suppress timestamps later than maxInitialTimestamp after a prompt without a timestamp
+        // Reference: https://github.com/openai/whisper/blob/ba3f3cd54b0e5b8ce1ab3de13e32122d0d5f98ab/whisper/decoding.py#L490
+        let startTokens = [specialTokens.startOfTranscriptToken, specialTokens.transcribeToken, specialTokens.translateToken]
+        if tokens.count == sampleBegin, let lastToken = tokens.last, startTokens.contains(lastToken), let maxInitialTimestampIndex {
+            let firstSuppressedTimestamp = specialTokens.timeTokenBegin + max(0, maxInitialTimestampIndex) + 1
+            if firstSuppressedTimestamp < logits.count {
+                logits.fillLastDimension(indexes: firstSuppressedTimestamp..<logits.count, with: -FloatType.infinity)
+            }
+        }
 
         // if sum of probability over timestamps is above any other token, sample timestamp
         if sumOfProbabilityOverTimestampsIsAboveAnyOtherToken(logits: logits, timeTokenBegin: specialTokens.timeTokenBegin) {
@@ -152,6 +150,31 @@ open class TimestampRulesFilter: LogitsFiltering {
         let scores = logits.toFloatArray()
         let timestampLogSumExp = Array(scores[timeTokenBegin...]).logSumExp()
         return timestampLogSumExp > vDSP.maximum(scores[..<timeTokenBegin])
+    }
+}
+
+/// Allows only the transcribe and translate tokens at the position after a predicted language token
+open class TaskTokenFilter: LogitsFiltering {
+    let specialTokens: SpecialTokens
+    let allLanguageTokens: Set<Int>
+    let sampleBegin: Int
+
+    public init(specialTokens: SpecialTokens, allLanguageTokens: Set<Int>, sampleBegin: Int) {
+        self.specialTokens = specialTokens
+        self.allLanguageTokens = allLanguageTokens
+        self.sampleBegin = sampleBegin
+    }
+
+    public func filterLogits(_ logits: MLMultiArray, withTokens tokens: [Int]) -> MLMultiArray {
+        guard tokens.count == sampleBegin + 1, let lastToken = tokens.last, allLanguageTokens.contains(lastToken) else {
+            return logits
+        }
+        let firstTaskToken = min(specialTokens.transcribeToken, specialTokens.translateToken)
+        let lastTaskToken = max(specialTokens.transcribeToken, specialTokens.translateToken)
+        logits.fillLastDimension(indexes: 0..<firstTaskToken, with: -FloatType.infinity)
+        logits.fillLastDimension(indexes: (firstTaskToken + 1)..<lastTaskToken, with: -FloatType.infinity)
+        logits.fillLastDimension(indexes: (lastTaskToken + 1)..<logits.count, with: -FloatType.infinity)
+        return logits
     }
 }
 

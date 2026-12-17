@@ -987,6 +987,27 @@ final class UnitTests: XCTestCase {
             "A real EOT at the first decoded token should produce an empty segment"
         )
         XCTAssertEqual(decoder.predictionCount, inputs.initialPrompt.count, "Decoding should stop exactly at the first decoded token")
+        XCTAssertNil(result.fallback, "A confident EOT should not request a fallback")
+    }
+
+    func testWeakEOTAtFirstDecodedTokenTriggersFallback() async throws {
+        let (decoder, inputs, sampler, encoderOutput, options) = try await MockTextDecoder.makePromptDecodingContext(firstTokenLogProbThreshold: -1.5)
+        let specialTokens = decoder.tokenizer!.specialTokens
+
+        // A logit of 6.0 over 1024 tokens gives EOT a log prob of about -1.26, below logProbThreshold and above firstTokenLogProbThreshold
+        decoder.script = [MockTextDecoder.Prediction(token: specialTokens.endToken, logit: 6.0)]
+
+        let result = try await decoder.decodeText(from: encoderOutput, using: inputs, sampler: sampler, options: options)
+
+        XCTAssertEqual(
+            result.tokens,
+            [specialTokens.startOfTranscriptToken, specialTokens.englishToken, specialTokens.transcribeToken, specialTokens.noTimestampsToken, specialTokens.endToken],
+            "A weak EOT should still end the segment"
+        )
+        XCTAssertEqual(result.avgLogProb, -1.26, accuracy: 0.05, "An empty segment should report the log prob of the EOT that ended it")
+        let fallback = try XCTUnwrap(result.fallback, "An empty segment from a weak EOT should request a fallback")
+        XCTAssertEqual(fallback.fallbackReason, "logProbThreshold")
+        XCTAssertTrue(fallback.needsFallback)
     }
 
     func testFirstTokenLogProbIgnoresPrefillPredictions() async throws {
@@ -1539,6 +1560,85 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(decodedText, "<|notimestamps|> And so my fellow Americans ask not what your country can do for you ask what you can do for your country.<|10.48|>")
     }
 
+    func testWindowClipTimeOnlySkipsAudioTheModelHasSeen() async throws {
+        let whisperKit = try await WhisperKit(WhisperKitConfig(model: "tiny", logLevel: .error))
+        let audioPath = try XCTUnwrap(Bundle.current(for: self).path(forResource: "jfk", ofType: "wav"))
+        let audio = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioPath)
+        let options = DecodingOptions()
+        XCTAssertEqual(options.windowClipTime, 1.0)
+
+        // 30 seconds of silence fill the first window, so 0.5 seconds of speech are in the second window
+        let speech = Array(audio[0..<WhisperKit.sampleRate / 2])
+        let unseenTail = [Float](repeating: 0, count: 30 * WhisperKit.sampleRate) + speech
+        let unseenResults = try await whisperKit.transcribe(audioArray: unseenTail, decodeOptions: options)
+        let unseen = try XCTUnwrap(unseenResults.first)
+        XCTAssertEqual(unseen.timings.totalDecodingWindows, 2, "Audio past the first window should be decoded")
+        XCTAssertTrue(unseen.text.lowercased().contains("and"), "Unexpected transcription: \(unseen.text)")
+
+        // 11 seconds of speech and 0.7 seconds of silence fit in the first window
+        let seenTail = audio + [Float](repeating: 0, count: WhisperKit.sampleRate * 7 / 10)
+        let seenResults = try await whisperKit.transcribe(audioArray: seenTail, decodeOptions: options)
+        let seen = try XCTUnwrap(seenResults.first)
+        XCTAssertEqual(seen.timings.totalDecodingWindows, 1, "Audio that the first window already decoded should be skipped")
+    }
+
+    func testClipPastEndOfAudioIsEmpty() async throws {
+        let config = WhisperKitConfig(model: "tiny", verbose: true, logLevel: .debug, load: true)
+        let whisperKit = try await WhisperKit(config)
+        let audioPath = try XCTUnwrap(Bundle.current(for: self).path(forResource: "jfk", ofType: "wav"))
+        let audio = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioPath)
+        let duration = Float(audio.count) / Float(WhisperKit.sampleRate)
+
+        // Both clips start at or after the end of the audio. The first is shorter than windowClipTime, the second is longer
+        for (start, end) in [(duration, duration + 0.5), (duration + 5, duration + 7)] {
+            let options = DecodingOptions(skipSpecialTokens: true, clipTimestamps: [start, end])
+            let results = try await whisperKit.transcribe(audioArray: audio, decodeOptions: options)
+            XCTAssertTrue(results.flatMap(\.segments).isEmpty, "A clip past the end of the audio should have no segments")
+        }
+    }
+
+    func testWindowThatDoesNotAdvanceSeekStillFinishes() async throws {
+        // Returns the same seek point that it receives, which also occurs when a window ends on <|0.00|>
+        class StalledSegmentSeeker: SegmentSeeker {
+            override func findSeekPointAndSegments(
+                decodingResult: DecodingResult,
+                options: DecodingOptions,
+                allSegmentsCount: Int,
+                currentSeek seek: Int,
+                segmentSize: Int,
+                sampleRate: Int,
+                timeToken: Int,
+                specialToken: Int,
+                tokenizer: WhisperTokenizer
+            ) -> (Int, [TranscriptionSegment]?) {
+                let (_, segments) = super.findSeekPointAndSegments(
+                    decodingResult: decodingResult,
+                    options: options,
+                    allSegmentsCount: allSegmentsCount,
+                    currentSeek: seek,
+                    segmentSize: segmentSize,
+                    sampleRate: sampleRate,
+                    timeToken: timeToken,
+                    specialToken: specialToken,
+                    tokenizer: tokenizer
+                )
+                return (seek, segments)
+            }
+        }
+
+        let config = WhisperKitConfig(model: "tiny", verbose: true, logLevel: .debug, load: true)
+        let whisperKit = try await WhisperKit(config)
+        whisperKit.segmentSeeker = StalledSegmentSeeker()
+        let audioPath = try XCTUnwrap(Bundle.current(for: self).path(forResource: "jfk", ofType: "wav"))
+        let audio = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioPath)
+
+        // The second clip is shorter than the default windowClipTime of 1 second
+        for clip in [audio, Array(audio[0..<Int(0.9 * Float(WhisperKit.sampleRate))])] {
+            let results = try await whisperKit.transcribe(audioArray: clip, decodeOptions: DecodingOptions(skipSpecialTokens: true))
+            XCTAssertEqual(results.first?.timings.totalDecodingWindows, 1, "A window that does not advance seek should be decoded once")
+        }
+    }
+
     func testWindowing() async throws {
         let config = WhisperKitConfig(model: "tiny", verbose: true, logLevel: .debug)
         let whisperKit = try await WhisperKit(config)
@@ -1927,6 +2027,64 @@ final class UnitTests: XCTestCase {
         }
     }
 
+    func testTextWithoutSpeechIsDropped() async throws {
+        struct TestCase {
+            /// Encoder frames that each word attends to, out of 1500
+            var attentionWidths = [1500, 1500]
+            /// Encoder frames that the token before the first word attends to
+            var startAttentionWidth = 1500
+            /// Logits of 5, 6 and 10 give log probabilities of about -2.07, -1.26 and -0.05
+            var firstWordLogit: Float = 6
+            /// A logit of -20 gives a probability below 1e-6, as in models that do not predict <|nospeech|>
+            var noSpeechLogit: Float = -20
+            var noSpeechThreshold: Float? = 0.6
+            let keepsText: Bool
+        }
+
+        for testCase in [
+            // The first word is unlikely, and both words attend to the same audio as the token before them
+            TestCase(keepsText: false),
+            // The first word, the second word or the token before them attends to different audio
+            TestCase(attentionWidths: [10, 1500], keepsText: true),
+            TestCase(attentionWidths: [1500, 10], keepsText: true),
+            TestCase(startAttentionWidth: 10, keepsText: true),
+            // The first word is likely
+            TestCase(firstWordLogit: 10, keepsText: true),
+            // If the model predicts <|nospeech|>, the limit for the first word is -1.5
+            TestCase(noSpeechLogit: 0, keepsText: true),
+            TestCase(firstWordLogit: 5, noSpeechLogit: 0, keepsText: false),
+            // The second word shares 0.6 of its attention, which is between the limits of 0.5 and 0.7
+            TestCase(attentionWidths: [1500, 900], keepsText: false),
+            TestCase(attentionWidths: [1500, 900], firstWordLogit: 5, noSpeechLogit: 0, keepsText: true),
+            // A nil threshold disables the check
+            TestCase(noSpeechThreshold: nil, keepsText: true),
+        ] {
+            // Prompt tokens before <|startoftranscript|> have no alignment row
+            let (decoder, inputs, _, encoderOutput, defaultOptions) = try await MockTextDecoder.makePromptDecodingContext(promptTokens: [200, 201])
+            var options = defaultOptions
+            options.noSpeechThreshold = testCase.noSpeechThreshold
+            let endToken = 1001
+            decoder.tokenizer = CustomTokenizer(specialTokenBegin: 1000, endToken: endToken)
+            decoder.noSpeechLogit = testCase.noSpeechLogit
+            decoder.script = Array(
+                repeating: MockTextDecoder.Prediction(token: 100, confident: true, attentionWidth: testCase.startAttentionWidth),
+                count: inputs.initialPrompt.count - 1
+            ) + [
+                MockTextDecoder.Prediction(token: 500, logit: testCase.firstWordLogit, attentionWidth: testCase.attentionWidths[0]),
+                MockTextDecoder.Prediction(token: 501, confident: true, attentionWidth: testCase.attentionWidths[1]),
+                MockTextDecoder.Prediction(token: endToken, confident: true, attentionWidth: 1),
+            ]
+            let sampler = GreedyTokenSampler(temperature: 0, eotToken: endToken, decodingOptions: options)
+
+            let result = try await decoder.decodeText(from: encoderOutput, using: inputs, sampler: sampler, options: options)
+
+            let words = testCase.keepsText ? [500, 501] : []
+            let prompt = inputs.initialPrompt.drop { $0 != decoder.tokenizer!.specialTokens.startOfTranscriptToken }
+            XCTAssertEqual(result.tokens, prompt + words + [endToken], "\(testCase)")
+            XCTAssertEqual(result.tokenLogProbs.count, result.tokens.count, "\(testCase)")
+        }
+    }
+
     func testNoSpeechThresholdSkipsSilentWindows() async throws {
         let config = WhisperKitConfig(model: "tiny", verbose: true, logLevel: .debug)
         let whisperKit = try await WhisperKit(config)
@@ -1962,6 +2120,13 @@ final class UnitTests: XCTestCase {
             XCTAssertEqual(!silenceSegments.isEmpty, keepsSilence, "Silent window with threshold \(threshold)")
         }
 
+        // Speech after a skipped window has the same result as the same speech alone
+        let speechThreshold = (speechProb + silenceProb) / 2
+        let speechAlone = try await segments(speech, noSpeechThreshold: speechThreshold)
+        let speechAfterSilence = try await segments(silence + speech, noSpeechThreshold: speechThreshold)
+        XCTAssertEqual(speechAfterSilence.map(\.tokens), speechAlone.map(\.tokens))
+        XCTAssertEqual(speechAfterSilence.map(\.avgLogprob), speechAlone.map(\.avgLogprob))
+
         // A confident decode keeps the window, even above the no-speech threshold
         let confidentSegments = try await segments(silence, noSpeechThreshold: silenceProb / 2, logProbThreshold: -100)
         XCTAssertFalse(confidentSegments.isEmpty)
@@ -1976,6 +2141,16 @@ final class UnitTests: XCTestCase {
         let keptFallbacks = try await fallbacks(noSpeechThreshold: nil)
         XCTAssertEqual(skippedFallbacks, 0)
         XCTAssertEqual(keptFallbacks, 1)
+    }
+
+    func testSkippedWindowWithWordTimestampsHasNoSegments() async throws {
+        let whisperKit = try await WhisperKit(WhisperKitConfig(model: "tiny", logLevel: .error))
+        let audioPath = try XCTUnwrap(Bundle.current(for: self).path(forResource: "jfk", ofType: "wav"))
+
+        // These thresholds skip every window as silence
+        let options = DecodingOptions(wordTimestamps: true, logProbThreshold: nil, noSpeechThreshold: 0)
+        let results = try await whisperKit.transcribe(audioPath: audioPath, decodeOptions: options)
+        XCTAssertTrue(results.flatMap(\.segments).isEmpty, "A skipped window should have no segments")
     }
 
     func testTemperatureIncrement() async throws {
@@ -2058,6 +2233,43 @@ final class UnitTests: XCTestCase {
         let text = results.map(\.text).joined()
         XCTAssertFalse(results.flatMap(\.segments).isEmpty, "A clip no longer than windowClipTime should still be decoded")
         XCTAssertTrue(text.normalized.contains("so my"), "Unexpected transcription: \(text)")
+    }
+
+    func testMaxInitialTimestampOutsideWindow() async throws {
+        let config = WhisperKitConfig(model: "tiny", verbose: true, logLevel: .debug, load: true)
+        let whisperKit = try await WhisperKit(config)
+        let audioPath = try XCTUnwrap(Bundle.current(for: self).path(forResource: "jfk", ofType: "wav"))
+
+        // One value is before the start of a 30-second window, and one is after its end
+        for maxInitialTimestamp: Float in [-1, 40] {
+            let results = try await whisperKit.transcribe(audioPath: audioPath, decodeOptions: DecodingOptions(maxInitialTimestamp: maxInitialTimestamp))
+            let text = results.map(\.text).joined()
+            XCTAssertTrue(text.normalized.contains("ask not"), "Unexpected transcription with maxInitialTimestamp \(maxInitialTimestamp): \(text)")
+        }
+    }
+
+    func testMaxInitialTimestampCapsPredictedFirstTimestamp() async throws {
+        let cappedStart = try await predictedFirstTimestamp(maxInitialTimestamp: 1.0)
+        let uncappedStart = try await predictedFirstTimestamp(maxInitialTimestamp: nil)
+        XCTAssertLessThanOrEqual(cappedStart, 1.0, "The first timestamp should be capped at maxInitialTimestamp")
+        XCTAssertEqual(uncappedStart, 5.0, accuracy: 0.001, "Without a cap the predicted first timestamp should be kept")
+    }
+
+    private func predictedFirstTimestamp(maxInitialTimestamp: Float?) async throws -> Float {
+        let (decoder, inputs, sampler, encoderOutput, options) = try await MockTextDecoder.makePromptDecodingContext(withoutTimestamps: false, maxInitialTimestamp: maxInitialTimestamp)
+        let specialTokens = decoder.tokenizer!.specialTokens
+        let firstTimestampIndex = inputs.initialPrompt.count - 1
+
+        // The prompt ends with <|0.00|>. If the last prefill prediction is a timestamp, it replaces <|0.00|>
+        let lateTimestamp = specialTokens.timeTokenBegin + Int(5.0 / WhisperKit.secondsPerTimeToken)
+        decoder.script =
+            Array(repeating: MockTextDecoder.Prediction(token: 100, confident: false), count: firstTimestampIndex - 1) + [
+                MockTextDecoder.Prediction(token: lateTimestamp, confident: true),
+                MockTextDecoder.Prediction(token: specialTokens.endToken, confident: true),
+            ]
+
+        let result = try await decoder.decodeText(from: encoderOutput, using: inputs, sampler: sampler, options: options)
+        return Float(result.tokens[firstTimestampIndex] - specialTokens.timeTokenBegin) * WhisperKit.secondsPerTimeToken
     }
 
     func testPromptTokens() async throws {
@@ -2629,6 +2841,56 @@ final class UnitTests: XCTestCase {
         let logits5 = try MLMultiArray.logits([1.1, 5.2, 0.3, 0.4, 0.2, 0.1, 0.2, 0.1, 0.1])
         let result5 = tokensFilter.filterLogits(logits5, withTokens: [1, 0, 1, 0, 4, 6, 7])
         XCTAssertEqual(result5.data(for: 2), [1.1, 5.2, -FloatType.infinity, 0.4, 0.2, 0.1, -FloatType.infinity, -FloatType.infinity, -FloatType.infinity])
+    }
+
+    func testTimestampRulesFilterMaxInitialTimestamp() throws {
+        let specialTokens = SpecialTokens.default(
+            noTimestampsToken: 2,
+            startOfTranscriptToken: 1,
+            timeTokenBegin: 5,
+            transcribeToken: 3,
+            translateToken: 4
+        )
+        // Timestamp tokens start at 5, so a maxInitialTimestampIndex of 1 suppresses timestamp tokens 7 and 8
+        let values: [FloatType] = [5.2, 0.1, 0.1, 0.1, 0.1, 0.2, 0.2, 0.2, 0.2]
+        let uncapped: [FloatType] = [5.2, 0.1, -FloatType.infinity, 0.1, 0.1, 0.2, 0.2, 0.2, 0.2]
+        let capped: [FloatType] = [5.2, 0.1, -FloatType.infinity, 0.1, 0.1, 0.2, 0.2, -FloatType.infinity, -FloatType.infinity]
+        let testCases: [(multilingual: Bool, sampleBegin: Int, tokens: [Int], expected: [FloatType])] = [
+            (true, 1, [1, 0, 3], capped), // The model samples the first timestamp after the task token
+            (false, 1, [1], capped), // English-only models have no task token
+            (true, 1, [1, 0, 3, 0], uncapped), // The second sampled token is not capped
+            (true, 4, [1, 0, 3, 5], uncapped), // The prompt already has the first timestamp
+            (true, 5, [1, 0, 3, 5, 0], uncapped), // The prompt ends with prefix text
+        ]
+        for testCase in testCases {
+            let tokensFilter = TimestampRulesFilter(
+                specialTokens: specialTokens,
+                sampleBegin: testCase.sampleBegin,
+                maxInitialTimestampIndex: 1,
+                isModelMultilingual: testCase.multilingual
+            )
+            let result = try tokensFilter.filterLogits(MLMultiArray.logits(values), withTokens: testCase.tokens)
+            XCTAssertEqual(result.data(for: 2), testCase.expected, "tokens: \(testCase.tokens)")
+        }
+    }
+
+    func testTaskTokenFilter() throws {
+        let tokensFilter = TaskTokenFilter(
+            specialTokens: .default(transcribeToken: 5, translateToken: 3),
+            allLanguageTokens: [1, 2],
+            sampleBegin: 1
+        )
+        let values: [FloatType] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
+
+        // Only the task tokens are left after a language token
+        let result = try tokensFilter.filterLogits(MLMultiArray.logits(values), withTokens: [0, 2])
+        XCTAssertEqual(result.data(for: 2), [-FloatType.infinity, -FloatType.infinity, -FloatType.infinity, 0.4, -FloatType.infinity, 0.6, -FloatType.infinity])
+
+        // The filter does not change the logits after other tokens or at other positions
+        for tokens in [[0], [0, 6], [0, 2, 5], [0, 2, 5, 1]] {
+            let result = try tokensFilter.filterLogits(MLMultiArray.logits(values), withTokens: tokens)
+            XCTAssertEqual(result.data(for: 2), values, "tokens: \(tokens)")
+        }
     }
 
     // MARK: - VAD Tests
@@ -3803,6 +4065,31 @@ final class UnitTests: XCTestCase {
         XCTAssertTrue(allFilters[0] is TimestampRulesFilter)
     }
 
+    func testCreateLogitsFiltersWithoutPrefillPrompt() {
+        let decoder = TextDecoder()
+        let tokenizer = CustomTokenizer(specialTokenBegin: 10)
+
+        // Only multilingual models sample a language and a task token
+        for (usePrefillPrompt, isMultilingual, expectedCount) in [(false, true, 1), (false, false, 0), (true, true, 0)] {
+            decoder.isModelMultilingual = isMultilingual
+            let options = DecodingOptions(
+                usePrefillPrompt: usePrefillPrompt,
+                withoutTimestamps: true,
+                suppressBlank: false,
+                suppressTokens: []
+            )
+
+            let allFilters = decoder.createLogitsFilters(
+                options: options,
+                initialPromptIndex: 1,
+                tokenizer: tokenizer
+            )
+
+            XCTAssertEqual(allFilters.count, expectedCount)
+            XCTAssertTrue(allFilters.allSatisfy { $0 is TaskTokenFilter })
+        }
+    }
+
     func testCreateLogitsFiltersAllFiltersEnabled() async throws {
         let customFilter = PlusOneFilter()
         let decoder = TextDecoder()
@@ -3937,9 +4224,9 @@ class CustomTokenizer: WhisperTokenizer {
     let specialTokens: SpecialTokens
     let allLanguageTokens: Set<Int>
 
-    init(specialTokenBegin: Int) {
+    init(specialTokenBegin: Int, endToken: Int = 1) {
         self.specialTokens = SpecialTokens(
-            endToken: 1,
+            endToken: endToken,
             englishToken: 2,
             noSpeechToken: 3,
             noTimestampsToken: 4,

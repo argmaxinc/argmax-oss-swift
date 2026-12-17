@@ -656,7 +656,8 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
 
             let nonInferenceStartTime = Date()
 
-            // As in OpenAI Whisper, read the no-speech probability from the unfiltered logits after the start-of-transcript token
+            // Read the no-speech probability from the unfiltered logits after the start-of-transcript token
+            // Reference: https://github.com/openai/whisper/blob/ba3f3cd54b0e5b8ce1ab3de13e32122d0d5f98ab/whisper/decoding.py#L692
             if tokenIndex < initialPromptIndex, nextToken == tokenizer.specialTokens.startOfTranscriptToken {
                 noSpeechProb = logits.softmaxProbability(of: tokenizer.specialTokens.noSpeechToken)
             }
@@ -664,6 +665,19 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
             // Update predicted token as current
             for filter in logitsFilters {
                 logits = filter.filterLogits(logits, withTokens: currentTokens)
+            }
+
+            // Suppress timestamps later than maxInitialTimestamp when the prompt ends with a timestamp
+            // Reference: https://github.com/openai/whisper/blob/ba3f3cd54b0e5b8ce1ab3de13e32122d0d5f98ab/whisper/decoding.py#L490
+            if tokenIndex == initialPromptIndex - 2,
+               let maxInitialTimestamp = options.maxInitialTimestamp,
+               currentTokens[initialPromptIndex - 1] >= tokenizer.specialTokens.timeTokenBegin
+            {
+                let maxInitialTimestampIndex = Int(maxInitialTimestamp / WhisperKit.secondsPerTimeToken)
+                let firstSuppressedTimestamp = tokenizer.specialTokens.timeTokenBegin + max(0, maxInitialTimestampIndex) + 1
+                if firstSuppressedTimestamp < logits.count {
+                    logits.fillLastDimension(indexes: firstSuppressedTimestamp..<logits.count, with: -FloatType.infinity)
+                }
             }
 
             let filteringTime = Date().timeIntervalSince(nonInferenceStartTime)
@@ -700,6 +714,12 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
                 currentTokens.count >= Constants.maxTokenContext - 1 ||
                 isFirstTokenLogProbTooLow
 
+            // Found the next token, store it
+            if !isPrefill, !isSegmentCompleted || sampleResult.completed {
+                currentTokens.append(nextToken)
+                logProbs.append(nextTokenLogProb)
+            }
+
             if isSegmentCompleted {
                 // Completed segment, stop the loop
                 timings.decodingNonPrediction += Date().timeIntervalSince(nonInferenceStartTime)
@@ -708,12 +728,6 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
                 break
             } else {
                 // MARK: KV Caching
-
-                if !isPrefill {
-                    // Found the next token, store it
-                    currentTokens.append(nextToken)
-                    logProbs.append(nextTokenLogProb)
-                }
 
                 // Update KV cache for this token
                 guard let decoderCache = decoderOutput.cache,
@@ -793,6 +807,20 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
 
         var cache: DecodingCache?
         if let inputs = decoderInputs as? DecodingInputs {
+            let textIndices = (initialPromptIndex..<currentTokens.count).filter { currentTokens[$0] < tokenizer.specialTokens.specialTokenBegin }
+            if options.noSpeechThreshold != nil, hasAlignment, let firstTextIndex = textIndices.first,
+               isTextWithoutSpeech(
+                   noSpeechProb: noSpeechProb,
+                   firstTextLogProb: logProbs[firstTextIndex],
+                   alignmentWeights: inputs.alignmentWeights,
+                   rows: textIndices.map { $0 - alignmentRowOffset }
+               )
+            {
+                Logging.debug("Dropping hallucinated text: \(tokenizer.decode(tokens: textIndices.map { currentTokens[$0] }))")
+                currentTokens.removeSubrange(initialPromptIndex...)
+                logProbs.removeSubrange(initialPromptIndex...)
+            }
+
             cache = DecodingCache(
                 keyCache: inputs.keyCache,
                 valueCache: inputs.valueCache,
@@ -812,8 +840,10 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
         let filteredTokens = Array(segmentTokens[startIndex...endIndex])
         let filteredLogProbs = Array(segmentLogProbs[startIndex...endIndex])
 
-        let sumLogProbs = filteredLogProbs.reduce(0, +)
-        let avgLogProbs = sumLogProbs / Float(filteredLogProbs.count)
+        // Only measure log probs of tokens that were sampled
+        let sampledLogProbs = filteredLogProbs.dropFirst(max(0, initialPromptIndex - startIndex))
+        let sumLogProbs = sampledLogProbs.reduce(0, +)
+        let avgLogProbs = sampledLogProbs.isEmpty ? 0 : sumLogProbs / Float(sampledLogProbs.count)
 
         var tokenProbs = [[Int: Float]]()
         for (index, token) in filteredTokens.enumerated() {
@@ -882,7 +912,8 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
         return decodingResult
     }
     
-    internal func createLogitsFilters(
+    /// Creates the filters that the decoder applies to the logits of each prediction.
+    open func createLogitsFilters(
         options: DecodingOptions,
         initialPromptIndex: Int,
         tokenizer: WhisperTokenizer
@@ -906,6 +937,16 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
             allFilters.append(SuppressTokensFilter(suppressTokens: filteredSuppressTokens))
         }
 
+        if !options.usePrefillPrompt, isModelMultilingual {
+            allFilters.append(
+                TaskTokenFilter(
+                    specialTokens: tokenizer.specialTokens,
+                    allLanguageTokens: tokenizer.allLanguageTokens,
+                    sampleBegin: initialPromptIndex
+                )
+            )
+        }
+
         if !options.withoutTimestamps {
             let maxInitialTimestampIndex: Int? =
                 if let maxInitialTimestamp = options.maxInitialTimestamp {
@@ -924,5 +965,35 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
         }
         
         return allFilters
+    }
+
+    /// Returns true if text was predicted during a likely silence.
+    /// Identified when every text token is attending to the same audio as a previous token.
+    open func isTextWithoutSpeech(noSpeechProb: Float, firstTextLogProb: Float, alignmentWeights: MLMultiArray, rows: [Int]) -> Bool {
+        // firstTextLimit is the maximum log probability of the first text token
+        // attentionLimit is the minimum attention, from 0 to 1, that each text token shares with the token before the text
+        // firstTextLimit and attentionLimit are chosen heuristically
+        let firstTextLimit: Float
+        let attentionLimit: Float
+        if noSpeechProb < 1e-6 {
+            firstTextLimit = -1
+            attentionLimit = 0.5
+        } else {
+            firstTextLimit = -1.5
+            attentionLimit = 0.7
+        }
+        guard let firstRow = rows.first, firstRow > 0, firstTextLogProb < firstTextLimit else { return false }
+        let columnCount = alignmentWeights.shape[1].intValue
+        let rowStride = alignmentWeights.strides[0].intValue
+        return alignmentWeights.withUnsafeBytes { bytes in
+            let weights = bytes.bindMemory(to: FloatType.self)
+            let startRow = (firstRow - 1) * rowStride
+            return rows.allSatisfy { row in
+                let sharedAttention = (0..<columnCount).reduce(Float(0)) { sum, column in
+                    sum + Float(min(weights[row * rowStride + column], weights[startRow + column]))
+                }
+                return sharedAttention > attentionLimit
+            }
+        }
     }
 }

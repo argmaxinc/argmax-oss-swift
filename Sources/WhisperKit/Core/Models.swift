@@ -95,7 +95,7 @@ public struct ModelComputeOptions: Sendable {
     public var textDecoderCompute: MLComputeUnits
 
     public init(
-        melCompute: MLComputeUnits = .cpuAndGPU,
+        melCompute: MLComputeUnits = .cpuOnly,
         audioEncoderCompute: MLComputeUnits? = nil,
         textDecoderCompute: MLComputeUnits = .cpuAndNeuralEngine
     ) {
@@ -368,7 +368,8 @@ public extension DecodingFallback {
         } else if let threshold = options.noSpeechThreshold, noSpeechProb > threshold,
                   let logProbThreshold = options.logProbThreshold, avgLogProb < logProbThreshold
         {
-            // silence detected: likely no speech and a low-confidence decode, as in OpenAI Whisper
+            // silence detected: likely no speech and a low-confidence decode
+            // Reference: https://github.com/openai/whisper/blob/31243bad24cc746f07d4c8bfdd2d974872cb1803/whisper/transcribe.py#L215
             self.init(needsFallback: false, fallbackReason: "silence")
         } else if let threshold = options.compressionRatioThreshold, compressionRatio > threshold {
             // too repetitive
