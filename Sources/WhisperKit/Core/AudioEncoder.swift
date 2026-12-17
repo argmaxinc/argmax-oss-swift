@@ -21,6 +21,9 @@ public protocol AudioEncoding {
 /// Backwards-compatible AudioEncoder implementation
 public class AudioEncoder: AudioEncoding, WhisperMLModel {
     @Protected public var model: MLModel?
+    /// Runs up to four predictions at once by default on macOS, and two elsewhere.
+    /// Assign a new `ConcurrencyLimitedQueue` to change the limit.
+    @Protected public var predictionQueue = ConcurrencyLimitedQueue(limit: TextDecoder.defaultPredictionLimit)
 
     public var embedSize: Int? {
         guard let inputDescription = model?.modelDescription.outputDescriptionsByName["encoder_output_embeds"] else { return nil }
@@ -58,7 +61,10 @@ public class AudioEncoder: AudioEncoding, WhisperMLModel {
         defer { Logging.endSignpost("EncodeAudio", interval: interval, signposter: Logging.AudioEncoding.signposter) }
 
         let modelInputs = AudioEncoderInput(melspectrogram_features: features)
-        let outputFeatures = try await model.asyncPrediction(from: modelInputs, options: MLPredictionOptions())
+        let outputFeatures = try await predictionQueue.run {
+            try Task.checkCancellation()
+            return try await model.asyncPrediction(from: modelInputs, options: MLPredictionOptions())
+        }
         let output = AudioEncoderOutput(features: outputFeatures)
         return output.encoder_output_embeds
     }

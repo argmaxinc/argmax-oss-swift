@@ -32,6 +32,60 @@ public final class UnfairLock: @unchecked Sendable {
     }
 }
 
+// MARK: - Concurrency Limited Queue
+
+/// Runs at most `limit` async operations at once and starts waiting operations in arrival order.
+/// A cancelled task keeps its place in line and still runs its operation.
+public final class ConcurrencyLimitedQueue: Sendable {
+    struct State {
+        var running = 0
+        var waiters = [CheckedContinuation<Void, Never>]()
+    }
+
+    let state = OSAllocatedUnfairLock(initialState: State())
+    private let limit: Int
+
+    /// - Parameter limit: The number of operations that can run at once. Values below 1 are treated as 1.
+    public init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    /// Waits until fewer than `limit` operations are running, then runs `operation` and returns its result.
+    public func run<T>(_ operation: () async throws -> T) async rethrows -> T {
+        await wait()
+        defer { signal() }
+        return try await operation()
+    }
+
+    private func wait() async {
+        await withCheckedContinuation { continuation in
+            let canStart = state.withLock { state in
+                if state.running < limit {
+                    state.running += 1
+                    return true
+                }
+                state.waiters.append(continuation)
+                return false
+            }
+            if canStart {
+                continuation.resume()
+            }
+        }
+    }
+
+    private func signal() {
+        let nextWaiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
+            guard !state.waiters.isEmpty else {
+                state.running -= 1
+                return nil
+            }
+            // The next waiter takes over this slot, so `running` stays the same
+            return state.waiters.removeFirst()
+        }
+        nextWaiter?.resume()
+    }
+}
+
 // MARK: - Property Lock
 
 /// Serializes whole-value reads and writes with an `os_unfair_lock`.

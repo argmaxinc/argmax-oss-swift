@@ -31,8 +31,10 @@ public extension AudioChunking {
                         updatedResult.segments = updatedSegments
                         updatedTranscriptionResults.append(updatedResult)
                     }
+                case .failure(is CancellationError):
+                    Logging.debug("Cancelled transcribing chunk \(index)")
                 case let .failure(error):
-                    Logging.debug("Error transcribing chunk \(index): \(error)")
+                    Logging.error("Error transcribing chunk \(index): \(error)")
             }
         }
         return updatedTranscriptionResults
