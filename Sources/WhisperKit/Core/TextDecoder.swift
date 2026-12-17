@@ -309,6 +309,19 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
     public var isModelMultilingual: Bool = false
     public var logitsFilters: [any LogitsFiltering]? = []
     private let earlyStopActor = EarlyStopActor()
+    /// Runs up to four predictions at once by default on macOS, and two elsewhere.
+    /// Core ML keeps an internal queue that lowers the QoS to default when this limit is exceeded, which can
+    /// cause timeouts. `predictionQueue` keeps predictions within the limit to prevent priority inversion.
+    /// Assign a new `ConcurrencyLimitedQueue` to change the limit.
+    @Protected public var predictionQueue = ConcurrencyLimitedQueue(limit: TextDecoder.defaultPredictionLimit)
+    /// The measured number of async predictions per model that Core ML runs at the caller's QoS.
+    static var defaultPredictionLimit: Int {
+        #if os(macOS) || targetEnvironment(macCatalyst)
+        return 4
+        #else
+        return 2
+        #endif
+    }
     private var languageLogitsFilter: LanguageLogitsFilter?
 
     public init() {}
@@ -411,7 +424,10 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
 
         try Task.checkCancellation()
 
-        let outputFeatures = try await model.asyncPrediction(from: modelInputs, options: MLPredictionOptions())
+        let outputFeatures = try await predictionQueue.run {
+            try Task.checkCancellation()
+            return try await model.asyncPrediction(from: modelInputs, options: MLPredictionOptions())
+        }
 
         let output = TextDecoderOutput(features: outputFeatures)
 

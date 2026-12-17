@@ -8,12 +8,15 @@
 public extension MLModel {
     /// Async wrapper for `MLModel.prediction` that uses native async prediction
     /// on macOS 14+ / iOS 17+ and falls back to a Task-wrapped call on older OS.
+    /// Core ML's async prediction is retried once if it times out.
     func asyncPrediction(
         from input: MLFeatureProvider,
         options: MLPredictionOptions = MLPredictionOptions()
     ) async throws -> MLFeatureProvider {
         if #available(macOS 14, iOS 17, watchOS 10, visionOS 1, *) {
-            return try await prediction(from: input, options: options)
+            return try await Self.withTimeoutRetry {
+                try await prediction(from: input, options: options)
+            }
         } else {
             return try await Task {
                 try prediction(from: input, options: options)
@@ -30,6 +33,30 @@ public extension MLModel {
         options: MLPredictionOptions = MLPredictionOptions()
     ) async throws -> MLFeatureProvider {
         try await prediction(from: input, using: state, options: options)
+    }
+}
+
+extension MLModel {
+    /// Runs `operation`, and runs it once more if it fails with a Core ML prediction timeout.
+    static func withTimeoutRetry<T>(_ operation: () async throws -> T) async throws -> T {
+        do {
+            return try await operation()
+        } catch where error.isPredictionTimeout {
+            Logging.error("Core ML prediction timed out, retrying once: \(error)")
+            return try await operation()
+        }
+    }
+}
+
+extension Error {
+    /// True if the error is a Core ML prediction timeout.
+    /// Core ML uses a generic error code for timeouts, so `isPredictionTimeout` checks the error message.
+    var isPredictionTimeout: Bool {
+        let error = self as NSError
+        guard error.domain == MLModelErrorDomain else { return false }
+        let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        return error.localizedDescription.contains("Timeout occurred")
+            || (underlying?.localizedDescription.contains("timed out") ?? false)
     }
 }
 
