@@ -123,6 +123,17 @@ public class SpeakerSegmenterModel: @unchecked Sendable {
         outputContinuation: AsyncStream<SpeakerSegmenterOutput>.Continuation,
         windowPadding: Int = 0
     ) async throws {
+        try await predict(audioArray: audioArray, outputContinuation: outputContinuation, windowPadding: windowPadding, outputSlots: nil)
+    }
+
+    /// With `outputSlots`, a worker takes a slot before it infers a chunk, and the consumer releases it when it is done
+    /// with the output. Without it, every chunk's output can wait in the stream at once.
+    func predict(
+        audioArray: [Float],
+        outputContinuation: AsyncStream<SpeakerSegmenterOutput>.Continuation,
+        windowPadding: Int = 0,
+        outputSlots: SegmenterOutputSlots?
+    ) async throws {
         defer { outputContinuation.finish() }
 
         guard let model else {
@@ -171,6 +182,14 @@ public class SpeakerSegmenterModel: @unchecked Sendable {
                 taskGroup.addTask { [model] in
                     for await chunk in chunkStream {
                         guard !Task.isCancelled else { break }
+                        if let outputSlots {
+                            await withTaskCancellationHandler {
+                                await outputSlots.acquire()
+                            } onCancel: {
+                                Task { await outputSlots.cancel() }
+                            }
+                            guard !Task.isCancelled else { break }
+                        }
                         Logging.debug("[SpeakerSegmenter][\(workerID)] inferring chunk \(chunk.index) count: \(chunk.range.count)")
 
                         var output: SpeakerSegmenterOutput
@@ -226,6 +245,44 @@ public class SpeakerSegmenterModel: @unchecked Sendable {
         } else {
             return Int(ceil(Double(audioLength) / chunkLength))
         }
+    }
+}
+
+/// Limits how many segmenter outputs exist at once, so they do not pile up in memory while the embedders are busy.
+actor SegmenterOutputSlots {
+    private let limit: Int
+    private var taken = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var isCancelled = false
+
+    init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    /// Waits until a slot is free. Returns at once after `cancel()`, so callers check for cancellation afterwards.
+    func acquire() async {
+        guard !isCancelled else { return }
+        if taken < limit {
+            taken += 1
+            return
+        }
+        // release() hands its slot straight to this waiter, so `taken` stays the same.
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if waiters.isEmpty {
+            taken -= 1
+        } else {
+            waiters.removeFirst().resume()
+        }
+    }
+
+    func cancel() {
+        isCancelled = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
     }
 }
 
