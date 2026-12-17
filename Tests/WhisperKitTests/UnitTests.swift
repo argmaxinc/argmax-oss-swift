@@ -2020,6 +2020,47 @@ final class UnitTests: XCTestCase {
         XCTAssertLessThan(Float(result5.timings.decodingSampling), Float(result10000.timings.decodingSampling), "topK=5 should be faster than topK=10000")
     }
 
+    func testSegmentTimestampsStayWithinUnpaddedAudio() throws {
+        let tokenizer = CustomTokenizer(specialTokenBegin: 1)
+        let time = tokenizer.specialTokens.timeTokenBegin
+        let eot = tokenizer.specialTokens.endToken
+        let rate = WhisperKit.sampleRate
+
+        // One second of audio at 2s, padded to the model's 30s window.
+        func decode(_ tokens: [Int]) throws -> (Int, [TranscriptionSegment]) {
+            var result = DecodingResult.emptyResults
+            result.tokens = tokens
+            result.tokenLogProbs = tokens.map { [$0: 0] }
+            let (seek, segments) = SegmentSeeker().findSeekPointAndSegments(
+                decodingResult: result, options: DecodingOptions(), allSegmentsCount: 0,
+                currentSeek: 2 * rate, segmentSize: rate, sampleRate: rate,
+                timeToken: time, specialToken: tokenizer.specialTokens.specialTokenBegin, tokenizer: tokenizer
+            )
+            return (seek, try XCTUnwrap(segments))
+        }
+
+        let halfSecond = time + 25
+        let twoSeconds = time + 100
+        let thirtySeconds = time + 1500
+        let (_, single) = try decode([time, 0, thirtySeconds, eot])
+        XCTAssertEqual(single.map(\.end), [3])
+        let (_, short) = try decode([time, 0, halfSecond, eot])
+        XCTAssertEqual(short.map(\.end), [2.5])
+        let (_, untimed) = try decode([0, eot])
+        XCTAssertEqual(untimed.map(\.end), [3])
+
+        // Keep the text of the last segment, even when both timestamps fall in padding.
+        let (seek, split) = try decode([
+            time, 0, halfSecond, halfSecond, 0, twoSeconds, twoSeconds, 0, thirtySeconds, eot,
+        ])
+        XCTAssertEqual(split.map(\.start), [2, 2.5, 3])
+        XCTAssertEqual(split.map(\.end), [2.5, 3, 3])
+        XCTAssertEqual(seek, 3 * rate)
+
+        let (earlySeek, _) = try decode([time, 0, time + 10, time + 10, 0, halfSecond, eot])
+        XCTAssertEqual(earlySeek, 2 * rate + rate / 2)
+    }
+
     func testSeekClips() async throws {
         var options = DecodingOptions(withoutTimestamps: true, clipTimestamps: [0])
 
