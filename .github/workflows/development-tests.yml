@@ -60,6 +60,7 @@ jobs:
       group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ matrix.os }}
       cancel-in-progress: true
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: macos-15

@@ -33,6 +33,7 @@ jobs:
     name: "${{ matrix.run-config['name'] }} on ${{ inputs.macos-runner }}"
     runs-on: ${{ inputs.macos-runner }}
     strategy:
+      fail-fast: false
       matrix:
         run-config:
           - {
@@ -61,7 +62,7 @@ jobs:
               device: "Apple Vision Pro",
               test-destination: "platform=visionOS Simulator,OS=${{ inputs.visionos-version }},name=Apple Vision Pro",
             }
-    timeout-minutes: ${{ matrix.run-config['name'] == 'visionOS' && 60 || 30 }}
+    timeout-minutes: ${{ matrix.run-config['name'] == 'visionOS' && 90 || matrix.run-config['name'] == 'iOS' && 60 || 30 }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd #v5.0.1
       - uses: maxim-lobanov/setup-xcode@v1
