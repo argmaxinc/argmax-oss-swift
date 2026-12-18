@@ -37,6 +37,9 @@ struct TranscribeCLIArguments: ParsableArguments {
     @Flag(help: "Verbose mode")
     var verbose: Bool = false
 
+    @Flag(help: "Show a live progress bar on stderr while transcribing")
+    var progress: Bool = false
+
     @Option(help: "Task to perform (transcribe or translate)")
     var task: String = "transcribe"
 

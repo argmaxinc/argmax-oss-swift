@@ -212,8 +212,10 @@ struct TranscribeCLI: AsyncParsableCommand {
         let progressState = ProgressState()
         var progressBarTask: Task<Void, Never>?
         
-        if cliArguments.verbose {
-            print("\nStarting transcription with progress tracking...")
+        if cliArguments.verbose || cliArguments.progress {
+            if cliArguments.verbose {
+                print("\nStarting transcription with progress tracking...")
+            }
 
             let smoothingFactor = 0.1 // For exponential moving average
 
@@ -236,7 +238,7 @@ struct TranscribeCLI: AsyncParsableCommand {
                         estimatedTimeRemaining = max(emaEstimatedTotalTime - elapsedTime, 0)
                     }
 
-                    printProgressBar(progress: progress, elapsedTime: elapsedTime, estimatedTimeRemaining: estimatedTimeRemaining)
+                    printProgressBar(progress: progress, elapsedTime: elapsedTime, estimatedTimeRemaining: estimatedTimeRemaining, toStderr: cliArguments.progress)
 
                     try? await Task.sleep(nanoseconds: 100_000_000) // Sleep for 0.1 seconds
                 }
@@ -250,17 +252,21 @@ struct TranscribeCLI: AsyncParsableCommand {
             decodeOptions: options
         )
 
-        if cliArguments.verbose {
+        if cliArguments.verbose || cliArguments.progress {
             // Indicate that transcription is done
             await progressState.stopTranscribing()
             // Wait for the progress bar task to finish
             await progressBarTask?.value
             
             let finalElapsedTime = Date().timeIntervalSince(startTime)
-            printProgressBar(progress: 1.0, elapsedTime: finalElapsedTime, estimatedTimeRemaining: 0)
+            printProgressBar(progress: 1.0, elapsedTime: finalElapsedTime, estimatedTimeRemaining: 0, toStderr: cliArguments.progress)
             
             // Move to new line after finishing
-            print()
+            if cliArguments.progress {
+                FileHandle.standardError.write(Data("\n".utf8))
+            } else {
+                print()
+            }
         }
 
         // TODO: we need to track the results between audio files, and shouldnt merge them
@@ -546,7 +552,7 @@ struct TranscribeCLI: AsyncParsableCommand {
         }
     }
 
-    private func printProgressBar(progress: Double, elapsedTime: TimeInterval, estimatedTimeRemaining: TimeInterval?) {
+    private func printProgressBar(progress: Double, elapsedTime: TimeInterval, estimatedTimeRemaining: TimeInterval?, toStderr: Bool = false) {
         let progressPercentage = Int(progress * 100)
         let barLength = 50
         let completedLength = Int(progress * Double(barLength))
@@ -559,14 +565,18 @@ struct TranscribeCLI: AsyncParsableCommand {
             estimatedTimeRemainingString = "Estimating..."
         }
 
-        // Clear the current line and return to the beginning
-        print("\r\u{001B}[K", terminator: "")
-
         var statusLine = "[\(bar)] \(progressPercentage)%"
         statusLine += String(format: " | Elapsed Time: %.2f s", elapsedTime)
         statusLine += " | Remaining: \(estimatedTimeRemainingString)"
 
-        print(statusLine, terminator: "")
-        fflush(stdout) // Ensure the output is flushed immediately
+        // Clear the current line and return to the beginning
+        let line = "\r\u{001B}[K" + statusLine
+        if toStderr {
+            // Keep stdout clean so transcription text can still be piped
+            FileHandle.standardError.write(Data(line.utf8))
+        } else {
+            print(line, terminator: "")
+            fflush(stdout) // Ensure the output is flushed immediately
+        }
     }
 }
