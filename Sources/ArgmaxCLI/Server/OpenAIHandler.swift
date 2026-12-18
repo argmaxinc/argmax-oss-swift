@@ -212,8 +212,9 @@ struct OpenAIHandler: APIProtocol {
         }
 
         // For transcription, set language if provided, otherwise let it auto-detect
-        if let requestLanguage = requestLanguage {
+        if let requestLanguage, Constants.languageCodes.contains(requestLanguage) {
             customOptions.language = requestLanguage
+            customOptions.usePrefillPrompt = true
             logger.notice("Request language: \(requestLanguage)")
         } else {
             logger.notice("Auto-detecting language for transcription")
@@ -387,7 +388,7 @@ struct OpenAIHandler: APIProtocol {
 
         // Create custom decoding options with request parameters
         var customOptions = TranscribeCLIUtils.createDecodingOptions(from: transcribeArguments, task: .translate)
-        if let requestLanguage {
+        if let requestLanguage, Constants.languageCodes.contains(requestLanguage) {
             customOptions.language = requestLanguage
             customOptions.usePrefillPrompt = true
             logger.notice("Request language: \(requestLanguage)")

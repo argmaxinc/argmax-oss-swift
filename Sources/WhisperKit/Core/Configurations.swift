@@ -146,7 +146,8 @@ open class WhisperKitConfig {
 ///   - skipSpecialTokens: Whether to skip special tokens in the output.
 ///   - withoutTimestamps: Whether to include timestamps in the transcription result.
 ///   - wordTimestamps: Whether to include word-level timestamps in the transcription result.
-///   - maxInitialTimestamp: Maximal initial timestamp.
+///   - maxInitialTimestamp: Maximum start time, in seconds, of the first segment in a window.
+///     The transcript does not include speech before the first segment.
 ///   - maxWindowSeek: If provided, prevents the seek in samples from exceeding this value for each window
 ///   - clipTimestamps: Array of timestamps (in seconds) to split the audio into segments for transcription.
 ///   - windowClipTime: Time in seconds to clip from the end of an audio window to help prevent hallucinations.
@@ -158,6 +159,7 @@ open class WhisperKitConfig {
 ///   - compressionRatioThreshold: If the compression ratio of the transcription text is above this value, it is too repetitive and treated as failed.
 ///   - logProbThreshold: If the average log probability over sampled tokens is below this value, treat as failed.
 ///   - firstTokenLogProbThreshold: If the log probability over the first sampled token is below this value, treat as failed.
+///     The last decoding attempt of a window ignores this value.
 ///   - noSpeechThreshold: If the no speech probability is higher than this value AND the average log
 ///                        probability over sampled tokens is below `logProbThreshold`, consider the segment as silent.
 public struct DecodingOptions: Codable, Sendable {
@@ -203,7 +205,7 @@ public struct DecodingOptions: Codable, Sendable {
         skipSpecialTokens: Bool = false,
         withoutTimestamps: Bool = false,
         wordTimestamps: Bool = false,
-        maxInitialTimestamp: Float? = nil,
+        maxInitialTimestamp: Float? = 1.0,
         maxWindowSeek: Int? = nil,
         clipTimestamps: [Float] = [],
         windowClipTime: Float = 1.0,
@@ -213,7 +215,7 @@ public struct DecodingOptions: Codable, Sendable {
         suppressTokens: [Int]? = nil,
         compressionRatioThreshold: Float? = 2.4,
         logProbThreshold: Float? = -1.0,
-        firstTokenLogProbThreshold: Float? = -1.5,
+        firstTokenLogProbThreshold: Float? = nil,
         noSpeechThreshold: Float? = 0.6,
         concurrentWorkerCount: Int? = nil,
         chunkingStrategy: ChunkingStrategy? = nil

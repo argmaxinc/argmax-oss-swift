@@ -440,15 +440,32 @@ public extension Publisher {
 final class MockTextDecoder: TextDecoder {
     struct Prediction {
         let token: Int
+        /// Logit of `token`. The other tokens have a logit of 0, except the no-speech token
+        let logit: Float
+        /// Number of encoder frames that get equal attention. If nil, the output has no alignment weights
+        let attentionWidth: Int?
+
         /// Confident predictions have a log probability near 0,
         /// unconfident ones near -log(vocabSize) ≈ -6.9.
-        let confident: Bool
+        init(token: Int, confident: Bool, attentionWidth: Int? = nil) {
+            self.init(token: token, logit: confident ? 10.0 : 0.1, attentionWidth: attentionWidth)
+        }
+
+        /// Sets the logit directly, for a log probability between -log(vocabSize) and 0.
+        /// The log probability is `logit - log(exp(logit) + vocabSize - 1)`.
+        init(token: Int, logit: Float, attentionWidth: Int? = nil) {
+            self.token = token
+            self.logit = logit
+            self.attentionWidth = attentionWidth
+        }
     }
 
     /// Token to predict at each successive `predictLogits` call.
     /// The last entry repeats if the decode loop runs longer than the script.
     var script: [Prediction] = []
     private(set) var predictionCount = 0
+    /// Logit of the no-speech token, unless the script predicts that token
+    var noSpeechLogit: Float = 0
     /// Return an output with no logits, as `TextDecoder` does after `unloadModel()`.
     var isModelUnloaded = false
 
@@ -473,28 +490,43 @@ final class MockTextDecoder: TextDecoder {
         predictionCount += 1
 
         let logits = try MLMultiArray(shape: [1, 1, NSNumber(value: vocabSize)], dataType: .float16, initialValue: FloatType(0))
-        // Keep the spike below ~11 so exp() stays within Float16 range on the BNNS sampling path
-        logits[prediction.token] = NSNumber(value: prediction.confident ? 10.0 : 0.1)
+        if let noSpeechToken = tokenizer?.specialTokens.noSpeechToken {
+            logits[noSpeechToken] = NSNumber(value: noSpeechLogit)
+        }
+        logits[prediction.token] = NSNumber(value: prediction.logit)
+
+        var alignmentWeights: MLMultiArray?
+        if let attentionWidth = prediction.attentionWidth {
+            // One row for this token, with one column for each of the 1500 encoder frames in a window
+            let weights = try MLMultiArray(shape: [1, 1500], dataType: .float16, initialValue: FloatType(0))
+            for frame in 0..<attentionWidth {
+                weights[frame] = NSNumber(value: 1 / Float(attentionWidth))
+            }
+            alignmentWeights = weights
+        }
 
         let cache = DecodingCache(
             keyCache: try MLMultiArray(shape: [1, 2, 1, 1], dataType: .float16, initialValue: FloatType(0)),
             valueCache: try MLMultiArray(shape: [1, 2, 1, 1], dataType: .float16, initialValue: FloatType(0)),
-            alignmentWeights: nil
+            alignmentWeights: alignmentWeights
         )
         return TextDecoderMLMultiArrayOutputType(logits: logits, cache: cache)
     }
 
-    /// Timestamps stay disabled: `CustomTokenizer` puts `timeTokenBegin` at 7, below the
+    /// Timestamps are disabled by default: `CustomTokenizer` puts `timeTokenBegin` at 7, below the
     /// content ids these tests use, so a timestamp-enabled run would misread them.
     static func makePromptDecodingContext(
         promptTokens: [Int]? = nil,
         prefixTokens: [Int]? = nil,
         sampleLength: Int = 20,
+        withoutTimestamps: Bool = true,
+        maxInitialTimestamp: Float? = 1.0,
         firstTokenLogProbThreshold: Float? = nil
     ) async throws -> (decoder: MockTextDecoder, inputs: any DecodingInputsType, sampler: GreedyTokenSampler, encoderOutput: MLMultiArray, options: DecodingOptions) {
         let options = DecodingOptions(
             sampleLength: sampleLength,
-            withoutTimestamps: true,
+            withoutTimestamps: withoutTimestamps,
+            maxInitialTimestamp: maxInitialTimestamp,
             promptTokens: promptTokens,
             prefixTokens: prefixTokens,
             firstTokenLogProbThreshold: firstTokenLogProbThreshold
