@@ -68,6 +68,32 @@ final class AudioStreamTranscriberTests: XCTestCase {
         XCTAssertEqual(recordingChanges.withLock { $0 }, [true, false])
     }
 
+    func testDisabledCompressionRatioThresholdDoesNotStopDecodingEarly() {
+        // A varied token sequence longer than the check window.
+        let progress = TranscriptionProgress(
+            timings: TranscriptionTimings(),
+            text: "",
+            tokens: Array(1...100),
+            avgLogprob: -0.1
+        )
+        var options = DecodingOptions()
+        options.compressionRatioThreshold = nil
+
+        XCTAssertNil(AudioStreamTranscriber.shouldStopEarly(progress: progress, options: options, compressionCheckWindow: 60))
+    }
+
+    func testRepetitiveTokensStopDecodingEarlyWithCompressionRatioThreshold() {
+        let progress = TranscriptionProgress(
+            timings: TranscriptionTimings(),
+            text: "",
+            tokens: Array(repeating: 7, count: 100),
+            avgLogprob: -0.1
+        )
+        let options = DecodingOptions(compressionRatioThreshold: 2.4)
+
+        XCTAssertEqual(AudioStreamTranscriber.shouldStopEarly(progress: progress, options: options, compressionCheckWindow: 60), false)
+    }
+
     private func makeTranscriber(
         audio: RecordingAudioProcessor,
         callback: @escaping AudioStreamTranscriberCallback

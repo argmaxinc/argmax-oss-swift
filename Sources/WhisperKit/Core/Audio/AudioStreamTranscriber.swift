@@ -225,7 +225,7 @@ public actor AudioStreamTranscriber {
         }
     }
 
-    private static func shouldStopEarly(
+    static func shouldStopEarly(
         progress: TranscriptionProgress,
         options: DecodingOptions,
         compressionCheckWindow: Int
@@ -234,7 +234,7 @@ public actor AudioStreamTranscriber {
         if currentTokens.count > compressionCheckWindow {
             let checkTokens: [Int] = currentTokens.suffix(compressionCheckWindow)
             let compressionRatio = TextUtilities.compressionRatio(of: checkTokens)
-            if compressionRatio > options.compressionRatioThreshold ?? 0.0 {
+            if let threshold = options.compressionRatioThreshold, compressionRatio > threshold {
                 return false
             }
         }
