@@ -92,6 +92,11 @@ public actor AudioStreamTranscriber {
     // can also be exercised with an AudioProcessing implementation without a microphone.
     func startRecordingAndTranscribing() async throws {
         state.isRecording = true
+        // The audio processor starts every recording with an empty buffer. Offsets from a
+        // previous session would make a restarted stream wait for the new buffer to outgrow
+        // the old one and then skip the start of the new audio.
+        state.lastBufferSize = 0
+        state.lastConfirmedSegmentEndSeconds = 0
         do {
             try audioProcessor.startRecordingLive(inputDeviceID: inputDeviceID) { [weak self] _ in
                 Task { [weak self] in
