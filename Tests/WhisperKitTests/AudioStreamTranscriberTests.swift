@@ -68,6 +68,32 @@ final class AudioStreamTranscriberTests: XCTestCase {
         XCTAssertEqual(recordingChanges.withLock { $0 }, [true, false])
     }
 
+    func testRestartTranscribesTheNewRecording() async throws {
+        let audio = RecordingAudioProcessor(sampleCount: WhisperKit.sampleRate * 2)
+        let bufferSizes = OSAllocatedUnfairLock(initialState: [Int]())
+        let transcriber = makeTranscriber(audio: audio) { oldState, newState in
+            if oldState.lastBufferSize != newState.lastBufferSize {
+                bufferSizes.withLock { [size = newState.lastBufferSize] in $0.append(size) }
+            }
+        }
+
+        // The unloaded decoder fails on the first transcription and ends the session.
+        try await transcriber.startRecordingAndTranscribing()
+        XCTAssertEqual(bufferSizes.withLock { $0 }, [WhisperKit.sampleRate * 2])
+
+        // A real AudioProcessor starts every recording with an empty buffer, so the
+        // second session has to submit its own audio again instead of waiting for the
+        // buffer to outgrow the size left over from the first session.
+        let second = Task { try await transcriber.startRecordingAndTranscribing() }
+        for _ in 0..<30 where bufferSizes.withLock({ $0.count }) < 3 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        await transcriber.stopStreamTranscription()
+        try await second.value
+
+        XCTAssertEqual(bufferSizes.withLock { $0 }, [WhisperKit.sampleRate * 2, 0, WhisperKit.sampleRate * 2])
+    }
+
     private func makeTranscriber(
         audio: RecordingAudioProcessor,
         callback: @escaping AudioStreamTranscriberCallback
