@@ -3408,6 +3408,39 @@ final class UnitTests: XCTestCase {
         }
     }
     
+    func testMergePunctuationsKeepsWordWhenSeveralAppendedPunctuationsFollow() {
+        // He said "stop." (the closing quote comes as its own word after the period)
+        let wordTimings = [
+            WordTiming(word: " stop", tokens: [1], start: 0, end: 1, probability: 1),
+            WordTiming(word: ".", tokens: [2], start: 1, end: 1.2, probability: 1),
+            WordTiming(word: "\"", tokens: [3], start: 1.2, end: 1.4, probability: 1),
+            WordTiming(word: " now", tokens: [4], start: 2, end: 3, probability: 1),
+        ]
+
+        let merged = SegmentSeeker().mergePunctuations(alignment: wordTimings)
+
+        XCTAssertEqual(merged.map(\.word), [" stop.\"", " now"])
+        XCTAssertEqual(merged.map(\.tokens), [[1, 2, 3], [4]])
+        XCTAssertEqual(merged[0].start, 0)
+        XCTAssertEqual(merged[0].end, 1)
+    }
+
+    func testMergePunctuationsKeepsPunctuationWhenSeveralPrependedPunctuationsPrecede() {
+        // ( "Hi  -- both opening marks come with a leading space
+        let wordTimings = [
+            WordTiming(word: " (", tokens: [1], start: 0, end: 0.2, probability: 1),
+            WordTiming(word: " \"", tokens: [2], start: 0.2, end: 0.4, probability: 1),
+            WordTiming(word: " Hi", tokens: [3], start: 1, end: 2, probability: 1),
+        ]
+
+        let merged = SegmentSeeker().mergePunctuations(alignment: wordTimings)
+
+        XCTAssertEqual(merged.map(\.word), [" ( \" Hi"])
+        XCTAssertEqual(merged.map(\.tokens), [[1, 2, 3]])
+        XCTAssertEqual(merged[0].start, 1)
+        XCTAssertEqual(merged[0].end, 2)
+    }
+
     func testMergePunctuationsSpanishStartWithPrepend() async {
         // Input starts with " ¿"
         // [" ¿", " Que", " pasa", " mundo", "?"]
