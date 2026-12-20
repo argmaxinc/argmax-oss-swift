@@ -302,8 +302,10 @@ open class SegmentSeeker: SegmentSeeking {
                CharacterSet.whitespaces.contains(firstChar),
                prepended.contains(previousWord.word.trimmingCharacters(in: .whitespaces))
             {
-                currentWord.word = previousWord.word + currentWord.word
-                currentWord.tokens = previousWord.tokens + currentWord.tokens
+                // Keep what was already merged into the previous word, such as an earlier prepended punctuation
+                let mergedPreviousWord = prependedAlignment.last ?? previousWord
+                currentWord.word = mergedPreviousWord.word + currentWord.word
+                currentWord.tokens = mergedPreviousWord.tokens + currentWord.tokens
                 if prependedAlignment.isEmpty {
                     prependedAlignment.append(currentWord)
                 } else {
@@ -322,7 +324,8 @@ open class SegmentSeeker: SegmentSeeking {
         // Merge appended punctuations
         for i in 1..<prependedAlignment.count {
             let currentWord = prependedAlignment[i]
-            var previousWord = prependedAlignment[i - 1]
+            // Merge into the word that already took earlier appended punctuations, so none of them is lost
+            var previousWord = appendedAlignment[appendedAlignment.count - 1]
             if !previousWord.word.hasSuffix(" "), appended.contains(currentWord.word.trimmingCharacters(in: .whitespaces)) {
                 previousWord.word = previousWord.word + currentWord.word
                 previousWord.tokens = previousWord.tokens + currentWord.tokens
