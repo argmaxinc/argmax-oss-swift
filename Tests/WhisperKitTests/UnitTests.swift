@@ -1736,6 +1736,35 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(wordTokens, expectedWordTokens, "Word tokens did not match expected output in Unicode split.")
     }
 
+    func testSplitToWordTokensKeepsInvalidByteAfterFirstWord() async throws {
+        let tokenizer = try await ModelUtilities.loadTokenizer(for: .tiny)
+
+        // こんにちは、世界 followed by 171, the first byte of ！ (171, 120, 223), without its
+        // continuation bytes, then more text. The full text really contains U+FFFD there,
+        // so the broken byte must be flushed as its own word instead of swallowing what follows.
+        let tokenIds = [38088, 1231, 24486, 171, 25212, 22985, 40498]
+
+        let (words, wordTokens) = tokenizer.splitToWordTokens(tokenIds: tokenIds)
+
+        XCTAssertEqual(wordTokens.flatMap { $0 }, tokenIds, "Split must not drop tokens after an invalid byte")
+        XCTAssertEqual(words.count, wordTokens.count)
+        XCTAssertEqual(wordTokens.last, [40498], "Words after the invalid byte should still be split")
+        XCTAssertTrue(wordTokens.contains([171]), "The invalid byte should be flushed as its own word")
+    }
+
+    func testSplitToWordTokensKeepsTrailingInvalidByteAfterFirstWord() async throws {
+        let tokenizer = try await ModelUtilities.loadTokenizer(for: .tiny)
+
+        // Decoding stopped on a lone first byte of a three byte character
+        let tokenIds = [38088, 1231, 24486, 171]
+
+        let (words, wordTokens) = tokenizer.splitToWordTokens(tokenIds: tokenIds)
+
+        XCTAssertEqual(wordTokens.flatMap { $0 }, tokenIds, "Split must not drop a trailing invalid byte")
+        XCTAssertEqual(words.count, wordTokens.count)
+        XCTAssertEqual(wordTokens.last, [171], "The trailing invalid byte should be its own word")
+    }
+
     func testSplitToWordTokensChineseTraditional() async throws {
         let tokenizer = try await ModelUtilities.loadTokenizer(for: .tiny)
 

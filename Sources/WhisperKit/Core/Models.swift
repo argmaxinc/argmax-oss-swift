@@ -1236,8 +1236,8 @@ open class WhisperTokenizerWrapper: WhisperTokenizer {
     }
 
     private func splitTokensOnUnicode(tokens: [Int]) -> (words: [String], wordTokens: [[Int]]) {
-        let decodedFull = tokenizer.decode(tokens: tokens)
-        let replacementString = "\u{fffd}"
+        let decodedFull = Array(tokenizer.decode(tokens: tokens).unicodeScalars)
+        let replacementScalar: Unicode.Scalar = "\u{fffd}"
 
         var words: [String] = []
         var wordTokens: [[Int]] = []
@@ -1247,17 +1247,21 @@ open class WhisperTokenizerWrapper: WhisperTokenizer {
         for token in tokens {
             currentTokens.append(token)
             let decoded = tokenizer.decode(tokens: currentTokens)
+            let decodedScalars = Array(decoded.unicodeScalars)
 
+            // An incomplete character is kept for the next token, unless the full text
+            // has a replacement character at this position too (the bytes are really invalid)
             var hasUnicodeInFullString = false
-            if let range = decoded.range(of: replacementString) {
-                hasUnicodeInFullString = decodedFull[range] == replacementString
+            if let replacementIndex = decodedScalars.firstIndex(of: replacementScalar) {
+                let fullIndex = unicodeOffset + replacementIndex
+                hasUnicodeInFullString = fullIndex < decodedFull.count && decodedFull[fullIndex] == replacementScalar
             }
 
-            if !decoded.contains(replacementString) || hasUnicodeInFullString {
+            if !decodedScalars.contains(replacementScalar) || hasUnicodeInFullString {
                 words.append(decoded)
                 wordTokens.append(currentTokens)
                 currentTokens = []
-                unicodeOffset += decoded.count
+                unicodeOffset += decodedScalars.count
             }
         }
 
