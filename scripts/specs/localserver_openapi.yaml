@@ -67,7 +67,6 @@ components:
   schemas:
     CreateTranscriptionRequest:
       type: object
-      additionalProperties: false
       properties:
         file:
           description: >
@@ -238,7 +237,6 @@ components:
       - type
     CreateTranslationRequest:
       type: object
-      additionalProperties: false
       properties:
         file:
           description: >

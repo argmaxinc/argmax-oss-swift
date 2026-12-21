@@ -170,6 +170,7 @@ internal enum Components {
                 }
             }
             case stream(OpenAPIRuntime.MultipartPart<Components.Schemas.CreateTranscriptionRequest.streamPayload>)
+            case undocumented(OpenAPIRuntime.MultipartRawPart)
         }
         /// Represents a transcription response returned by model, based on the provided input.
         ///
@@ -441,6 +442,7 @@ internal enum Components {
                 }
             }
             case language(OpenAPIRuntime.MultipartPart<Components.Schemas.CreateTranslationRequest.languagePayload>)
+            case undocumented(OpenAPIRuntime.MultipartRawPart)
         }
         /// - Remark: Generated from `#/components/schemas/CreateTranslationResponseJson`.
         internal struct CreateTranslationResponseJson: Codable, Hashable, Sendable {
@@ -965,6 +967,7 @@ internal enum Operations {
                         }
                     }
                     case stream(OpenAPIRuntime.MultipartPart<Operations.createTranscription.Input.Body.multipartFormPayload.streamPayload>)
+                    case undocumented(OpenAPIRuntime.MultipartRawPart)
                 }
                 /// - Remark: Generated from `#/paths/audio/transcriptions/POST/requestBody/content/multipart\/form-data`.
                 case multipartForm(OpenAPIRuntime.MultipartBody<Operations.createTranscription.Input.Body.multipartFormPayload>)
@@ -1228,6 +1231,7 @@ internal enum Operations {
                         }
                     }
                     case language(OpenAPIRuntime.MultipartPart<Operations.createTranslation.Input.Body.multipartFormPayload.languagePayload>)
+                    case undocumented(OpenAPIRuntime.MultipartRawPart)
                 }
                 /// - Remark: Generated from `#/paths/audio/translations/POST/requestBody/content/multipart\/form-data`.
                 case multipartForm(OpenAPIRuntime.MultipartBody<Operations.createTranslation.Input.Body.multipartFormPayload>)
