@@ -74,6 +74,118 @@ final class HubApiTests: XCTestCase {
         ])
     }
 
+    // MARK: - Expected files (partial cache detection, #491)
+
+    func testInterruptedSnapshotRecordsExpectedFilesAndFailsOfflineValidation() async throws {
+        let (hub, repo, repoRoot, pendingDownload) = try await makePartialSnapshot(name: "cancel")
+        let task = Task { try await hub.snapshot(from: repo) }
+        await fulfillment(of: [pendingDownload], timeout: 5)
+        task.cancel()
+        _ = try? await task.value
+
+        // The list is written before any download starts, so it survives the interruption.
+        XCTAssertEqual(hub.readExpectedFiles(in: metadataDirectory(repoRoot)), ["config.json", "weights.bin"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repoRoot.appendingPathComponent("weights.bin").path))
+
+        // config.json is present with valid metadata, so this cache passed offline validation before the list existed.
+        let offlineHub = HubApi(downloadBase: tempDir, hfToken: "", useOfflineMode: true)
+        do {
+            let result = try await offlineHub.snapshot(from: repo)
+            XCTFail("Offline validation accepted a partial snapshot: \(result.path)")
+        } catch let HubApi.EnvironmentError.fileIntegrityError(message) {
+            XCTAssertTrue(message.contains("weights.bin"), message)
+        }
+    }
+
+    func testCompletedSnapshotPassesOfflineValidation() async throws {
+        let (hub, repo, repoRoot, _) = try await makePartialSnapshot(name: "complete")
+        _ = try await hub.snapshot(from: repo)
+        XCTAssertEqual(hub.readExpectedFiles(in: metadataDirectory(repoRoot)), ["config.json", "weights.bin"])
+
+        let offlineHub = HubApi(downloadBase: tempDir, hfToken: "", useOfflineMode: true)
+        let result = try await offlineHub.snapshot(from: repo)
+        XCTAssertEqual(result, repoRoot)
+    }
+
+    func testOfflineValidationWithoutExpectedFilesKeepsPreviousBehavior() async throws {
+        let (offlineHub, repo, repoRoot) = try makeLocalCache(name: "legacy", presentFiles: ["config.json"], expectedFiles: nil)
+
+        let result = try await offlineHub.snapshot(from: repo)
+        XCTAssertEqual(result, repoRoot)
+    }
+
+    func testOfflineValidationIgnoresUnreadableExpectedFiles() async throws {
+        let (offlineHub, repo, repoRoot) = try makeLocalCache(name: "damaged", presentFiles: ["config.json"], expectedFiles: nil)
+        try Data(#"["config.json", "weig"#.utf8).write(to: metadataDirectory(repoRoot).appendingPathComponent(HubApi.expectedFilesFileName))
+
+        XCTAssertNil(offlineHub.readExpectedFiles(in: metadataDirectory(repoRoot)))
+        let result = try await offlineHub.snapshot(from: repo)
+        XCTAssertEqual(result, repoRoot)
+    }
+
+    func testOfflineValidationChecksOnlyRequestedGlobs() async throws {
+        let (offlineHub, repo, repoRoot) = try makeLocalCache(
+            name: "components",
+            presentFiles: ["encoder/model.mil"],
+            expectedFiles: ["encoder/model.mil", "decoder/model.mil"]
+        )
+
+        // The requested component is complete; the missing decoder file belongs to a component not requested.
+        let result = try await offlineHub.snapshot(from: repo, matching: ["encoder/*"])
+        XCTAssertEqual(result, repoRoot)
+
+        // Asking for the whole repo must notice the missing decoder file.
+        do {
+            _ = try await offlineHub.snapshot(from: repo)
+            XCTFail("Offline validation accepted a repo with a missing expected file")
+        } catch let HubApi.EnvironmentError.fileIntegrityError(message) {
+            XCTAssertTrue(message.contains("decoder/model.mil"), message)
+        }
+    }
+
+    func testWriteExpectedFilesReplacesOnlyRequestedComponent() throws {
+        let hub = HubApi(downloadBase: tempDir, hfToken: "", useOfflineMode: true)
+        let directory = tempDir.appendingPathComponent("metadata")
+
+        try hub.writeExpectedFiles(["encoder/a.bin", "encoder/b.bin", "decoder/a.bin"], globs: [], in: directory)
+        // Re-downloading the encoder replaces its entries (b.bin was removed upstream) and keeps the decoder's.
+        try hub.writeExpectedFiles(["encoder/a.bin", "encoder/c.bin"], globs: ["encoder/*"], in: directory)
+        XCTAssertEqual(hub.readExpectedFiles(in: directory), ["decoder/a.bin", "encoder/a.bin", "encoder/c.bin"])
+
+        // No globs means the whole repo, so the list is replaced.
+        try hub.writeExpectedFiles(["config.json"], globs: [], in: directory)
+        XCTAssertEqual(hub.readExpectedFiles(in: directory), ["config.json"])
+    }
+
+    // MARK: - Helpers
+
+    private func metadataDirectory(_ repoRoot: URL) -> URL {
+        repoRoot.appendingPathComponent(".cache/huggingface/download")
+    }
+
+    /// Builds a cache on disk as a previous download would have left it, without a server: each present file has
+    /// its `.metadata` sidecar, and `expectedFiles` (when given) is recorded as the snapshot's expected list.
+    private func makeLocalCache(name: String, presentFiles: [String], expectedFiles: [String]?) throws -> (HubApi, HubApi.Repo, URL) {
+        let hub = HubApi(downloadBase: tempDir, hfToken: "", useOfflineMode: true)
+        let repo = HubApi.Repo(id: "test/\(name)")
+        let repoRoot = hub.localRepoLocation(repo)
+        for file in presentFiles {
+            let fileURL = repoRoot.appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try SnapshotHTTPServer.fileData.write(to: fileURL)
+            try hub.writeDownloadMetadata(
+                commitHash: SnapshotHTTPServer.commitHash,
+                etag: "etag-\(file)",
+                metadataPath: metadataDirectory(repoRoot).appendingPathComponent(file + ".metadata")
+            )
+        }
+        try FileManager.default.createDirectory(at: metadataDirectory(repoRoot), withIntermediateDirectories: true)
+        if let expectedFiles {
+            try hub.writeExpectedFiles(expectedFiles, globs: [], in: metadataDirectory(repoRoot))
+        }
+        return (hub, repo, repoRoot)
+    }
+
     private func makePartialSnapshot(name: String) async throws -> (HubApi, HubApi.Repo, URL, XCTestExpectation) {
         let server = try SnapshotHTTPServer()
         addTeardownBlock { server.stop() }

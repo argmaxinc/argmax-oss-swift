@@ -433,6 +433,43 @@ extension HubApi {
         }
     }
 
+    // Argmax-modification: persist the repo-relative filenames a snapshot expects, so offline validation can
+    // detect files that are missing from disk (for example after an interrupted first download), not only
+    // files that are present but corrupted. Upstream has no equivalent.
+    static let expectedFilesFileName = "expected-files.json"
+
+    /// Records `filenames` as the files expected for the components matched by `globs`.
+    ///
+    /// Entries already recorded that match `globs` are replaced, so a re-download picks up files added to or
+    /// removed from the repo. Entries for other components are kept, since callers fetch components with
+    /// separate snapshot calls. Empty `globs` means the whole repo, so the list is replaced.
+    /// The file is written atomically, so an interrupted write leaves either the old list or the new one.
+    func writeExpectedFiles(_ filenames: [String], globs: [String], in metadataDirectory: URL) throws {
+        var expected = Set(readExpectedFiles(in: metadataDirectory) ?? [])
+        if globs.isEmpty {
+            expected.removeAll()
+        } else {
+            for glob in globs {
+                expected.subtract(Array(expected).matching(glob: glob))
+            }
+        }
+        expected.formUnion(filenames)
+
+        let url = metadataDirectory.appending(path: Self.expectedFilesFileName)
+        try FileManager.default.createDirectory(at: metadataDirectory, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(expected.sorted())
+        try data.write(to: url, options: .atomic)
+    }
+
+    /// Returns the expected filenames recorded by ``writeExpectedFiles(_:globs:in:)``, or `nil` when there is
+    /// no readable list (a cache written before this list existed, or an unreadable file). Callers treat `nil`
+    /// as "skip the completeness check", so a damaged list never rejects a cache that validated before.
+    func readExpectedFiles(in metadataDirectory: URL) -> [String]? {
+        let url = metadataDirectory.appending(path: Self.expectedFilesFileName)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode([String].self, from: data)
+    }
+
     struct HubFileDownloader {
         let hub: HubApi
         let repo: Repo
@@ -608,6 +645,27 @@ extension HubApi {
                 }
             }
 
+            // Argmax-modification: the loop below only validates files that are present, so a partially downloaded
+            // snapshot (e.g. `model.mil` or `weights/weight.bin` never written) would pass. When the online path has
+            // recorded which files the snapshot expects, require every expected file for the requested globs to
+            // exist. Without a readable list (caches from older versions) the check is skipped, as before.
+            if let expectedFiles = readExpectedFiles(in: repoMetadataDestination) {
+                let requiredFiles: [String]
+                if globs.isEmpty {
+                    requiredFiles = expectedFiles
+                } else {
+                    requiredFiles = Array(Set(globs.flatMap { expectedFiles.matching(glob: $0) })).sorted()
+                }
+                let missingFiles = requiredFiles.filter {
+                    !FileManager.default.fileExists(atPath: repoDestination.appending(path: $0).path)
+                }
+                if let firstMissing = missingFiles.first {
+                    throw EnvironmentError.fileIntegrityError(
+                        String(localized: "\(missingFiles.count) expected file(s) missing locally, including \(firstMissing)")
+                    )
+                }
+            }
+
             for fileUrl in fileUrls {
                 // Argmax-modification: build the `.metadata` path from the repo-relative path, mirroring how
                 // HubFileDownloader writes it (repoMetadataDestination + relativeFilename + ".metadata").
@@ -638,6 +696,10 @@ extension HubApi {
         }
 
         let filenames = try await getFilenames(from: repo, revision: revision, matching: globs)
+        // Argmax-modification: record the expected files before downloading any of them, so an interrupted first
+        // download still leaves a list that offline validation can check the folder against. A failed write only
+        // disables that check (no list means the previous behavior), so it must not fail the download.
+        try? writeExpectedFiles(filenames, globs: globs, in: repoMetadataDestination)
         let progress = Progress(totalUnitCount: Int64(filenames.count))
         for filename in filenames {
             let fileProgress = Progress(totalUnitCount: 100, parent: progress, pendingUnitCount: 1)
