@@ -124,6 +124,21 @@ def clean_spec(minimal_spec):
             for item in obj:
                 fix_multipart_types(item)
     
+    # Allow unknown multipart fields: OpenAI-compatible clients send extra fields
+    # (e.g. vad_filter), and "additionalProperties: false" makes the server reject them
+    def allow_unknown_multipart_fields(spec):
+        schemas = spec.get("components", {}).get("schemas", {})
+        for path_item in spec.get("paths", {}).values():
+            for operation in path_item.values():
+                if not isinstance(operation, dict):
+                    continue
+                content = operation.get("requestBody", {}).get("content", {})
+                multipart = content.get("multipart/form-data", {})
+                for schema_name in find_schema_refs(multipart.get("schema", {})):
+                    schema = schemas.get(schema_name)
+                    if isinstance(schema, dict):
+                        schema.pop("additionalProperties", None)
+    
     # Add discriminator and type fields to transcription response schemas
     def add_discriminator(obj):
         if isinstance(obj, dict):
@@ -207,6 +222,7 @@ def clean_spec(minimal_spec):
     fix_file_fields(minimal_spec)
     add_language_param(minimal_spec)
     fix_multipart_types(minimal_spec)
+    allow_unknown_multipart_fields(minimal_spec)
     add_discriminator(minimal_spec)
     apply_folded_scalars(minimal_spec)
 

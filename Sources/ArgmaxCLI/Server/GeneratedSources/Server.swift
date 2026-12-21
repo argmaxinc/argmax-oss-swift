@@ -92,7 +92,7 @@ fileprivate extension UniversalServer where APIHandler: APIProtocol {
                             .multipartForm(value)
                         },
                         boundary: contentType.requiredBoundary(),
-                        allowsUnknownParts: false,
+                        allowsUnknownParts: true,
                         requiredExactlyOncePartNames: [
                             "file",
                             "model"
@@ -258,7 +258,7 @@ fileprivate extension UniversalServer where APIHandler: APIProtocol {
                                     filename: filename
                                 ))
                             default:
-                                preconditionFailure("Unknown part should be rejected by multipart validation.")
+                                return .undocumented(part)
                             }
                         }
                     )
@@ -342,7 +342,7 @@ fileprivate extension UniversalServer where APIHandler: APIProtocol {
                             .multipartForm(value)
                         },
                         boundary: contentType.requiredBoundary(),
-                        allowsUnknownParts: false,
+                        allowsUnknownParts: true,
                         requiredExactlyOncePartNames: [
                             "file",
                             "model"
@@ -456,7 +456,7 @@ fileprivate extension UniversalServer where APIHandler: APIProtocol {
                                     filename: filename
                                 ))
                             default:
-                                preconditionFailure("Unknown part should be rejected by multipart validation.")
+                                return .undocumented(part)
                             }
                         }
                     )

@@ -195,6 +195,11 @@ struct OpenAIHandler: APIProtocol {
                 let streamStr = try await String(collecting: streamFlag.payload.body, upTo: 8)
                 requestStream = streamStr.lowercased() == "true"
                 logger.notice("Request streaming: \(requestStream)")
+
+            case .undocumented(let part):
+                // Ignore fields outside the spec, but drain the body so the next part can be read
+                logger.debug("Ignoring unknown form field: \(part.name ?? "<unnamed>")")
+                for try await _ in part.body {}
             }
         }
 
@@ -379,6 +384,11 @@ struct OpenAIHandler: APIProtocol {
 
             case .language(let langPart):
                 requestLanguage = try await String(collecting: langPart.payload.body, upTo: 16)
+
+            case .undocumented(let part):
+                // Ignore fields outside the spec, but drain the body so the next part can be read
+                logger.debug("Ignoring unknown form field: \(part.name ?? "<unnamed>")")
+                for try await _ in part.body {}
             }
         }
 
