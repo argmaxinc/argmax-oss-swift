@@ -1431,6 +1431,10 @@ struct ContentView: View {
                         localModels.append(model)
                     }
 
+                    if !whisperKit.modelVariant.isMultilingual {
+                        selectedTask = DecodingTask.transcribe.description
+                    }
+
                     availableLanguages = Constants.languages.map { $0.key }.sorted()
                     loadingProgressValue = 1.0
                     modelState = whisperKit.modelState
