@@ -59,6 +59,25 @@ public enum ModelVariant: CustomStringConvertible, CaseIterable {
         }
     }
 
+    /// The language codes this variant can transcribe, as accepted by `DecodingOptions.language`.
+    ///
+    /// English-only variants support just `Constants.defaultLanguageCode`. Cantonese (`yue`) was
+    /// added in `large-v3`, so the earlier multilingual variants do not include it.
+    ///
+    /// - Note: `large-v3` turbo (`openai_whisper-large-v3-v20240930`) is detected as `.largev3` and
+    ///   accepts the same languages, but it can give much worse results than the full `large-v3`
+    ///   outside of English.
+    public var supportedLanguageCodes: Set<String> {
+        switch self {
+            case .tinyEn, .baseEn, .smallEn, .mediumEn:
+                return [Constants.defaultLanguageCode]
+            case .tiny, .base, .small, .medium, .large, .largev2:
+                return Constants.languageCodes.subtracting(["yue"])
+            case .largev3:
+                return Constants.languageCodes
+        }
+    }
+
     public var description: String {
         switch self {
             case .tiny:

@@ -17,6 +17,14 @@ open class WhisperKit {
         }
     }
 
+    /// The language codes supported by the loaded model, see `ModelVariant.supportedLanguageCodes`.
+    ///
+    /// - Note: `modelVariant` is `.tiny` until `loadModels()` detects the variant of the loaded model,
+    ///   so only rely on this value once the models are loaded.
+    public var supportedLanguageCodes: Set<String> {
+        modelVariant.supportedLanguageCodes
+    }
+
     public var modelCompute: ModelComputeOptions
     public var audioInputOptions: AudioInputOptions
 
