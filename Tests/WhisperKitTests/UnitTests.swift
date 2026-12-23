@@ -1388,6 +1388,39 @@ final class UnitTests: XCTestCase {
                           "Multilingual detection should match variant for \(expectedVariant)")
         }
     }
+
+    func testSupportedLanguageCodes() async throws {
+        let englishOnly: Set<String> = [Constants.defaultLanguageCode]
+        let multilingual = Constants.languageCodes.subtracting(["yue"])
+        let expectedCodes: [(variant: ModelVariant, codes: Set<String>)] = [
+            (.tiny, multilingual),
+            (.tinyEn, englishOnly),
+            (.base, multilingual),
+            (.baseEn, englishOnly),
+            (.small, multilingual),
+            (.smallEn, englishOnly),
+            (.medium, multilingual),
+            (.mediumEn, englishOnly),
+            (.large, multilingual),
+            (.largev2, multilingual),
+            (.largev3, Constants.languageCodes) // Large v3 adds Cantonese
+        ]
+        XCTAssertEqual(expectedCodes.count, ModelVariant.allCases.count, "Every variant should be covered")
+
+        for (variant, codes) in expectedCodes {
+            XCTAssertEqual(variant.supportedLanguageCodes, codes, "Unexpected language codes for \(variant)")
+            XCTAssertEqual(variant.supportedLanguageCodes.count > 1, variant.isMultilingual,
+                           "Language codes should match isMultilingual for \(variant)")
+        }
+
+        XCTAssertTrue(multilingual.contains("pt"))
+        XCTAssertFalse(multilingual.contains("yue"), "Cantonese is only supported by large-v3")
+        XCTAssertTrue(ModelVariant.largev3.supportedLanguageCodes.contains("yue"))
+
+        // Before any model is loaded, WhisperKit reports the languages of its default variant
+        let whisperKit = try await WhisperKit(WhisperKitConfig(load: false, download: false))
+        XCTAssertEqual(whisperKit.supportedLanguageCodes, whisperKit.modelVariant.supportedLanguageCodes)
+    }
     
     func testTokenizerLoadingThroughModelLoading() async throws {
         // Test tokenizer loading through WhisperKit model loading process
