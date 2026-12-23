@@ -451,6 +451,179 @@ final class AudioProcessorTests: XCTestCase {
         return audioURL.path
     }
 
+    func testResampleAudioDoesNotRepeatInputTail() throws {
+        // An impulse at frame 0 should decay to zero well before the end of a resampled buffer.
+        // Repeatedly returning the same buffer from AVAudioConverterInputBlock wraps frame 0 back
+        // into the resampler tail, producing a phantom echo at the end of the output.
+        let cases: [(sampleRate: Double, inputFrames: AVAudioFrameCount, expectedFrames: Int)] = [
+            (44_100, 44_100, 16_000),
+            (48_000, 48_000, 16_000),
+            (96_000, 1_000, 166),
+            (8_000, 32, 64),
+        ]
+
+        for testCase in cases {
+            let inputFormat = try XCTUnwrap(
+                AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: testCase.sampleRate, channels: 1, interleaved: false)
+            )
+            let inputBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: testCase.inputFrames))
+            inputBuffer.frameLength = testCase.inputFrames
+            let inputSamples = try XCTUnwrap(inputBuffer.floatChannelData?[0])
+            for i in 0..<Int(testCase.inputFrames) {
+                inputSamples[i] = 0
+            }
+            inputSamples[0] = 1.0
+
+            let resampled = try XCTUnwrap(
+                AudioProcessor.resampleAudio(fromBuffer: inputBuffer, toSampleRate: 16_000, channelCount: 1)
+            )
+            let outputSamples = Array(
+                UnsafeBufferPointer(
+                    start: try XCTUnwrap(resampled.floatChannelData?[0]),
+                    count: Int(resampled.frameLength)
+                )
+            )
+
+            XCTAssertEqual(
+                outputSamples.count,
+                testCase.expectedFrames,
+                "Unexpected resampled frame count for \(testCase.sampleRate) Hz"
+            )
+            let tailMax = outputSamples.suffix(5).map(abs).max() ?? 0
+            XCTAssertLessThan(
+                tailMax,
+                1e-4,
+                "Unexpected phantom echo in tail for \(testCase.sampleRate) Hz: \(tailMax)"
+            )
+        }
+    }
+
+    func testResampleBufferReusesConverterWithoutCorruptingPhase() throws {
+        // Use a frequency (437 Hz) that does not divide the 100 ms chunk length evenly so wrapping
+        // frame 0 back into the resampler causes a visible phase jump across chunks.
+        let outputFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+        )
+        let frequency = 437.0
+
+        for sampleRate in [44_100.0, 48_000.0] {
+            let inputFormat = try XCTUnwrap(
+                AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)
+            )
+            let converter = try XCTUnwrap(AVAudioConverter(from: inputFormat, to: outputFormat))
+            let chunkFrames = Int(sampleRate * 0.1)
+
+            var allOutput = [Float]()
+            for chunkIndex in 0..<5 {
+                let chunk = try XCTUnwrap(
+                    AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(chunkFrames))
+                )
+                chunk.frameLength = AVAudioFrameCount(chunkFrames)
+                let ptr = try XCTUnwrap(chunk.floatChannelData?[0])
+                for i in 0..<chunkFrames {
+                    let sampleIndex = chunkIndex * chunkFrames + i
+                    ptr[i] = sin(Float(2.0 * .pi * frequency * Double(sampleIndex) / sampleRate)) * 0.5
+                }
+
+                let converted = try AudioProcessor.resampleBuffer(chunk, with: converter)
+                XCTAssertGreaterThan(
+                    converted.frameLength,
+                    0,
+                    "Converter returned empty buffer on chunk \(chunkIndex) for \(sampleRate) Hz"
+                )
+                let convertedSamples = try XCTUnwrap(converted.floatChannelData?[0])
+                allOutput.append(contentsOf: UnsafeBufferPointer(start: convertedSamples, count: Int(converted.frameLength)))
+            }
+
+            XCTAssertEqual(allOutput.count, 8_000, "Unexpected total output frames for \(sampleRate) Hz")
+
+            var squaredErrorSum = 0.0
+            for (i, sample) in allOutput.enumerated() {
+                let expected = sin(Float(2.0 * .pi * frequency * Double(i) / 16_000.0)) * 0.5
+                let diff = Double(sample - expected)
+                squaredErrorSum += diff * diff
+            }
+            let rmsError = sqrt(squaredErrorSum / Double(allOutput.count))
+            XCTAssertLessThan(
+                rmsError,
+                0.01,
+                "Resampled sine wave phase corrupted for \(sampleRate) Hz (RMS error: \(rmsError))"
+            )
+        }
+    }
+
+    func testResampleBufferHandlesEmptyAndShortBuffers() throws {
+        let inputFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 96_000, channels: 1, interleaved: false)
+        )
+        let outputFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+        )
+        let converter = try XCTUnwrap(AVAudioConverter(from: inputFormat, to: outputFormat))
+
+        let emptyBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: 0))
+        emptyBuffer.frameLength = 0
+        let emptyResult = try AudioProcessor.resampleBuffer(emptyBuffer, with: converter)
+        XCTAssertEqual(emptyResult.frameLength, 0)
+
+        let shortBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: 1))
+        shortBuffer.frameLength = 1
+        shortBuffer.floatChannelData?[0][0] = 0.5
+        let shortResult = try AudioProcessor.resampleBuffer(shortBuffer, with: converter)
+        XCTAssertEqual(
+            shortResult.frameLength,
+            0,
+            "A single 96 kHz sample should not be repeatedly fed to fabricate a 16 kHz output sample"
+        )
+    }
+
+    func testResampleBufferStreamingPreservesContinuity() throws {
+        let outputFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+        )
+        let frequency = 437.0
+
+        for sampleRate in [44_100.0, 48_000.0] {
+            let inputFormat = try XCTUnwrap(
+                AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)
+            )
+            let converter = try XCTUnwrap(AVAudioConverter(from: inputFormat, to: outputFormat))
+            let chunkFrames = Int(sampleRate * 0.1)
+
+            var allOutput = [Float]()
+            for chunkIndex in 0..<5 {
+                let chunk = try XCTUnwrap(
+                    AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(chunkFrames))
+                )
+                chunk.frameLength = AVAudioFrameCount(chunkFrames)
+                let ptr = try XCTUnwrap(chunk.floatChannelData?[0])
+                for i in 0..<chunkFrames {
+                    let sampleIndex = chunkIndex * chunkFrames + i
+                    ptr[i] = sin(Float(2.0 * .pi * frequency * Double(sampleIndex) / sampleRate)) * 0.5
+                }
+
+                let converted = try AudioProcessor.resampleBuffer(chunk, with: converter, endOfStream: false)
+                let convertedSamples = try XCTUnwrap(converted.floatChannelData?[0])
+                allOutput.append(contentsOf: UnsafeBufferPointer(start: convertedSamples, count: Int(converted.frameLength)))
+            }
+
+            XCTAssertGreaterThan(allOutput.count, 7_500, "Streaming resampler should emit continuous frames for \(sampleRate) Hz")
+
+            var squaredErrorSum = 0.0
+            for (i, sample) in allOutput.enumerated() {
+                let expected = sin(Float(2.0 * .pi * frequency * Double(i) / 16_000.0)) * 0.5
+                let diff = Double(sample - expected)
+                squaredErrorSum += diff * diff
+            }
+            let rmsError = sqrt(squaredErrorSum / Double(allOutput.count))
+            XCTAssertLessThan(
+                rmsError,
+                0.001,
+                "Streaming resampler lost filter continuity for \(sampleRate) Hz (RMS error: \(rmsError))"
+            )
+        }
+    }
+
     func testVADAudioChunkerClampsClipEndToAudioLength() async throws {
         let sampleRate = WhisperKit.sampleRate
         let audioArray = (0..<(sampleRate * 70)).map { 0.5 * sin(Float($0) * 0.05) }

@@ -518,6 +518,21 @@ open class AudioProcessor: NSObject, AudioProcessing {
     /// - Returns: Resampled audio as an AVAudioPCMBuffer.
     /// - Throws: WhisperError if resampling fails.
     public static func resampleBuffer(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter) throws -> AVAudioPCMBuffer {
+        try resampleBuffer(buffer, with: converter, endOfStream: true)
+    }
+
+    static func resampleBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        with converter: AVAudioConverter,
+        endOfStream: Bool
+    ) throws -> AVAudioPCMBuffer {
+        guard buffer.frameLength > 0 else {
+            guard let emptyBuffer = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: 0) else {
+                throw WhisperError.audioProcessingFailed("Failed to create converted buffer")
+            }
+            return emptyBuffer
+        }
+
         var capacity = converter.outputFormat.sampleRate * Double(buffer.frameLength) / converter.inputFormat.sampleRate
 
         // Check if the capacity is a whole number
@@ -535,11 +550,13 @@ open class AudioProcessor: NSObject, AudioProcessing {
             throw WhisperError.audioProcessingFailed("Failed to create converted buffer")
         }
 
+        var hasSuppliedBuffer = false
         let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
-            if buffer.frameLength == 0 {
-                outStatus.pointee = .endOfStream
+            if hasSuppliedBuffer {
+                outStatus.pointee = endOfStream ? .endOfStream : .noDataNow
                 return nil
             } else {
+                hasSuppliedBuffer = true
                 outStatus.pointee = .haveData
                 return buffer
             }
@@ -550,6 +567,11 @@ open class AudioProcessor: NSObject, AudioProcessing {
 
         if status == .error, let conversionError = error {
             throw WhisperError.audioProcessingFailed("Error converting audio: \(conversionError)")
+        }
+
+        // Reset after finishing a stream so callers reusing the same converter do not stay stuck at end-of-stream.
+        if endOfStream {
+            converter.reset()
         }
 
         return convertedBuffer
@@ -1040,7 +1062,7 @@ public extension AudioProcessor {
             var buffer = buffer
             if !buffer.format.sampleRate.isEqual(to: Double(WhisperKit.sampleRate)) {
                 do {
-                    buffer = try Self.resampleBuffer(buffer, with: converter)
+                    buffer = try Self.resampleBuffer(buffer, with: converter, endOfStream: false)
                 } catch {
                     Logging.error("Failed to resample buffer: \(error)")
                     return
