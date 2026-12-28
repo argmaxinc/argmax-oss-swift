@@ -19,11 +19,16 @@ public extension AudioChunking {
         for (index, chunkedResult) in chunkedResults.enumerated() {
             switch chunkedResult {
                 case let .success(results):
-                    let seekTime = Float(audioChunks[index].seekOffsetIndex) / Float(WhisperKit.sampleRate)
+                    let seekOffsetIndex = audioChunks[index].seekOffsetIndex
+                    let seekTime = Float(seekOffsetIndex) / Float(WhisperKit.sampleRate)
                     for result in results {
                         var updatedSegments = [TranscriptionSegment]()
                         for segment in result.segments {
-                            let updatedSegment = TranscriptionUtilities.updateSegmentTimings(segment: segment, seekTime: seekTime)
+                            // Pass the sample index itself: converting seekTime back to samples can land one short
+                            let updatedSegment = TranscriptionUtilities.updateSegmentTimings(
+                                segment: segment,
+                                seekOffsetIndex: seekOffsetIndex
+                            )
                             updatedSegments.append(updatedSegment)
                         }
                         let updatedResult = result
