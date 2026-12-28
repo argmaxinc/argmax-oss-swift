@@ -207,7 +207,8 @@ public final class SpeakerEmbedderModel: @unchecked Sendable {
     private func processChunk(
         context: SpeakerEmbedderContext,
         chunkIndex: Int,
-        audioChunk: MLMultiArray
+        audioChunk: MLMultiArray,
+        validSampleCount: Int
     ) async throws -> [SpeakerEmbedding] {
         let windowsCount = context.windowsCount
         let framesPerChunk = context.framesPerChunk
@@ -252,8 +253,7 @@ public final class SpeakerEmbedderModel: @unchecked Sendable {
             }
         }
 
-        let waveformCount = audioChunk.shape[0].intValue
-        let waveform = try reshapeMultiArray(audioChunk, to: [1, waveformCount])
+        let waveform = try preprocessorWaveform(from: audioChunk, validSampleCount: validSampleCount)
 
         let preEmbedderInput = SpeakerEmbedderPreprocessorInput(waveforms: waveform)
         let preprocessorModel = try getPreprocessorModel()
@@ -345,7 +345,8 @@ public final class SpeakerEmbedderModel: @unchecked Sendable {
         let embeddings = try await processChunk(
             context: context,
             chunkIndex: chunkIndex,
-            audioChunk: segmenterOutput.audioChunk
+            audioChunk: segmenterOutput.audioChunk,
+            validSampleCount: segmenterOutput.waveformSampleCount
         )
 
         Logging.debug("[SpeakerEmbedder] Chunk \(chunkIndex) created \(embeddings.count) embeddings")
@@ -362,6 +363,22 @@ public final class SpeakerEmbedderModel: @unchecked Sendable {
         }
 
         return result
+    }
+
+    /// The preprocessor mean-normalizes its log-mel features over the whole chunk, so the zero padding of a
+    /// final short chunk shifts the features, and thus the embeddings, of its real audio. Fill that padding with
+    /// mirrored audio instead. The segmenter keeps its zero-padded input, so segmentation is unaffected.
+    private func preprocessorWaveform(from audioChunk: MLMultiArray, validSampleCount: Int) throws -> MLMultiArray {
+        let waveformCount = audioChunk.shape[0].intValue
+        guard validSampleCount > 0, validSampleCount < waveformCount, audioChunk.dataType == .float32 else {
+            return try reshapeMultiArray(audioChunk, to: [1, waveformCount])
+        }
+
+        let waveform = try MLMultiArray(shape: [1, NSNumber(value: waveformCount)], dataType: .float32)
+        let samples = UnsafeMutableBufferPointer(start: waveform.dataPointer.assumingMemoryBound(to: Float.self), count: waveformCount)
+        samples.baseAddress!.initialize(from: audioChunk.dataPointer.assumingMemoryBound(to: Float.self), count: validSampleCount)
+        MathOps.mirrorPadTail(samples, validCount: validSampleCount)
+        return waveform
     }
 
     /// Reshape an MLMultiArray without copying data (zero-copy pointer view).

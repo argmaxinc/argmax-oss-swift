@@ -53,6 +53,15 @@ final class PyannoteIntegrationTests: XCTestCase {
         XCTAssertFalse(result.segments.isEmpty, "Should have at least one segment")
     }
 
+    func testPaddedFinalChunkKeepsSingleSpeaker() async throws {
+        // 55 s of one voice: the final chunk holds 13 s of audio and 17 s of padding.
+        let clip = try loadAudio(named: "jfk")
+        let audioArray = Array(repeating: clip, count: 5).flatMap { $0 }
+        let speakerKit = try await SpeakerKit()
+        let result = try await speakerKit.diarize(audioArray: audioArray)
+        XCTAssertEqual(result.speakerCount, 1, "Padding in the final chunk should not create an extra speaker")
+    }
+
     func testDiarizationReportsEmbeddingProgressBeforeClustering() async throws {
         let audioArray = try loadAudio(named: "VADAudio")
         let speakerKit = try await SpeakerKit()
