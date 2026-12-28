@@ -82,8 +82,10 @@ open class VADAudioChunker: AudioChunking {
 
             // Loop through the current clip until we reach the end
             // Typically this will be the full audio file, unless seek points are explicitly provided
+            // The clip's first chunk is always kept, even when the clip is no longer than windowPadding,
+            // as TranscribeTask does since #538; windowPadding only skips a short tail after it
             var startIndex = seekClipStart
-            while startIndex < seekClipEnd - windowPadding {
+            while startIndex < seekClipEnd, startIndex == seekClipStart || startIndex < seekClipEnd - windowPadding {
                 guard startIndex >= 0 && startIndex < audioArray.count else {
                     throw WhisperError.audioProcessingFailed("startIndex is outside the buffer size")
                 }
