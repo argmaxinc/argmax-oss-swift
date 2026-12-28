@@ -495,6 +495,34 @@ final class AudioProcessorTests: XCTestCase {
         }
     }
 
+    func testVADAudioChunkerKeepsClipNoLongerThanWindowPadding() async throws {
+        let sampleRate = WhisperKit.sampleRate
+        let audioArray = (0..<(sampleRate * 45)).map { 0.5 * sin(Float($0) * 0.05) }
+        let maxChunkLength = sampleRate * 30
+
+        // A 0.8s clip is shorter than the chunker's 1s windowPadding
+        var options = DecodingOptions()
+        options.clipTimestamps = [10, 10.8]
+        let chunks = try await VADAudioChunker().chunkAll(
+            audioArray: audioArray,
+            maxChunkLength: maxChunkLength,
+            decodeOptions: options
+        )
+
+        XCTAssertEqual(chunks.count, 1)
+        XCTAssertEqual(chunks.first?.seekOffsetIndex, sampleRate * 10)
+        XCTAssertEqual(chunks.first?.audioSamples.count, Int(Float(sampleRate) * 0.8))
+
+        // An empty clip still yields no chunks
+        options.clipTimestamps = [10, 10]
+        let emptyChunks = try await VADAudioChunker().chunkAll(
+            audioArray: audioArray,
+            maxChunkLength: maxChunkLength,
+            decodeOptions: options
+        )
+        XCTAssertTrue(emptyChunks.isEmpty)
+    }
+
     /// Extracts the deterministic sample-count payload emitted by
     /// `ConcurrencyTrackingWhisperKit` from a transcription result.
     private func sampleCount(from result: Result<[TranscriptionResult], Swift.Error>) throws -> Int {
