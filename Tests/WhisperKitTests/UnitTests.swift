@@ -2630,6 +2630,22 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(uniqueArray, ["model1", "model2", "model3"], "Ordered set should contain unique elements in order")
     }
 
+    func testFormatTimeRoundsToMilliseconds() {
+        let writer = WriteSRT(outputDir: ".")
+        let cases: [(seconds: Float, srt: String, vtt: String)] = [
+            (0, "00:00:00,000", "00:00.000"),
+            (2.3, "00:00:02,300", "00:02.300"),
+            (4.6, "00:00:04,600", "00:04.600"),
+            (59.9996, "00:01:00,000", "01:00.000"),
+            (100.02, "00:01:40,020", "01:40.020"),
+            (3723.5, "01:02:03,500", "01:02:03.500"),
+        ]
+        for (seconds, srt, vtt) in cases {
+            XCTAssertEqual(writer.formatTime(seconds: seconds, alwaysIncludeHours: true, decimalMarker: ","), srt)
+            XCTAssertEqual(writer.formatTime(seconds: seconds, alwaysIncludeHours: false, decimalMarker: "."), vtt)
+        }
+    }
+
     // MARK: - TokenSampler Tests
 
     func testGreedySamplerPicksArgmax() async throws {
