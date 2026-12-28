@@ -495,6 +495,18 @@ final class AudioProcessorTests: XCTestCase {
         }
     }
 
+    func testUpdateSeekOffsetsForResultsAddsChunkOffsetExactly() {
+        let chunker = VADAudioChunker()
+        // Some offsets, such as 251, came out one sample short through seekTime as a Float
+        for seekOffsetIndex in [251, 16000 * 30 + 1] + Array(0..<2000) {
+            let chunk = AudioChunk(seekOffsetIndex: seekOffsetIndex, audioSamples: [0])
+            let segment = TranscriptionSegment(seek: 100, start: 0, end: 1)
+            let result = TranscriptionResult(text: "x", segments: [segment], language: "en", timings: TranscriptionTimings())
+            let updated = chunker.updateSeekOffsetsForResults(chunkedResults: [.success([result])], audioChunks: [chunk])
+            XCTAssertEqual(updated.first?.segments.first?.seek, seekOffsetIndex + 100, "seekOffsetIndex \(seekOffsetIndex)")
+        }
+    }
+
     /// Extracts the deterministic sample-count payload emitted by
     /// `ConcurrencyTrackingWhisperKit` from a transcription result.
     private func sampleCount(from result: Result<[TranscriptionResult], Swift.Error>) throws -> Int {
