@@ -12,10 +12,13 @@ public protocol ResultWriting {
 public extension ResultWriting {
     /// Format a time value as a string
     func formatTime(seconds: Float, alwaysIncludeHours: Bool, decimalMarker: String) -> String {
-        let hrs = Int(seconds / 3600)
-        let mins = Int((seconds.truncatingRemainder(dividingBy: 3600)) / 60)
-        let secs = Int(seconds.truncatingRemainder(dividingBy: 60))
-        let msec = Int((seconds - floor(seconds)) * 1000)
+        // Round to whole milliseconds first, as openai-whisper's format_timestamp does: truncating the
+        // fraction wrote 2.3 (2.2999999523 as a Float) as 2.299
+        let totalMilliseconds = Int((Double(seconds) * 1000).rounded())
+        let hrs = totalMilliseconds / 3_600_000
+        let mins = totalMilliseconds % 3_600_000 / 60000
+        let secs = totalMilliseconds % 60000 / 1000
+        let msec = totalMilliseconds % 1000
 
         if alwaysIncludeHours || hrs > 0 {
             return String(format: "%02d:%02d:%02d\(decimalMarker)%03d", hrs, mins, secs, msec)
