@@ -16,6 +16,9 @@ typealias ServerMiddlewareNext = @Sendable (HTTPRequest, HTTPBody?, ServerReques
 /// The size limit counts the bytes of the whole body, so it also covers chunked requests without
 /// `Content-Length` and requests with several file parts. Bodies above the limit fail with 413,
 /// bodies that send nothing for `readTimeout` fail with 408.
+///
+/// Whatever the handler leaves unread is discarded in the background. Vapor stops reading from the
+/// connection once the body iterator is dropped early, so it would never see the client close it.
 struct RequestBodyLimitMiddleware: ServerMiddleware {
     let maxBytes: Int
     let readTimeout: Duration?
@@ -35,18 +38,13 @@ struct RequestBodyLimitMiddleware: ServerMiddleware {
         }
 
         let counter = ByteCounter(limit: maxBytes)
-        var limited = HTTPBody(
-            body.map { chunk in try counter.add(chunk) },
+        let reader = BodyReader(body)
+        let limited = HTTPBody(
+            BodyReaderSequence(reader: reader, timeout: readTimeout).map { chunk in try counter.add(chunk) },
             length: body.length,
             iterationBehavior: body.iterationBehavior
         )
-        if let readTimeout {
-            limited = HTTPBody(
-                ReadTimeoutSequence(base: limited, timeout: readTimeout),
-                length: body.length,
-                iterationBehavior: body.iterationBehavior
-            )
-        }
+        defer { Task { await reader.drain() } }
 
         do {
             return try await next(request, limited, metadata)
@@ -89,46 +87,74 @@ private final class ByteCounter: @unchecked Sendable {
 ///
 /// Unlike Vapor's `idleTimeout`, this only runs while the body is being read, so long
 /// non-streaming transcriptions are not affected.
-private struct ReadTimeoutSequence: AsyncSequence, Sendable {
+private struct BodyReaderSequence: AsyncSequence, Sendable {
     typealias Element = ArraySlice<UInt8>
 
-    let base: HTTPBody
-    let timeout: Duration
+    let reader: BodyReader
+    let timeout: Duration?
 
     func makeAsyncIterator() -> Iterator {
-        Iterator(reader: Reader(base.makeAsyncIterator()), timeout: timeout)
+        Iterator(reader: reader, timeout: timeout)
     }
 
     struct Iterator: AsyncIteratorProtocol {
-        let reader: Reader
-        let timeout: Duration
+        let reader: BodyReader
+        let timeout: Duration?
 
         mutating func next() async throws -> ArraySlice<UInt8>? {
-            let reader = reader
-            let timeout = timeout
-            return try await withThrowingTaskGroup(of: ArraySlice<UInt8>?.self) { group in
-                group.addTask { try await reader.next() }
-                group.addTask {
-                    try await Task.sleep(for: timeout)
-                    throw RequestBodyTimeoutError()
-                }
-                defer { group.cancelAll() }
-                let chunk = try await group.next()
-                return chunk ?? nil
-            }
+            try await reader.next(timeout: timeout)
         }
     }
+}
 
-    // Only one read is in flight at a time, so the iterator is never accessed concurrently.
-    final class Reader: @unchecked Sendable {
-        private var base: HTTPBody.Iterator
+// Only one read is in flight at a time, so the state is never accessed concurrently.
+private final class BodyReader: @unchecked Sendable {
+    private let body: HTTPBody
+    private var iterator: HTTPBody.Iterator?
+    private var pendingRead: Task<ArraySlice<UInt8>?, Error>?
 
-        init(_ base: HTTPBody.Iterator) {
-            self.base = base
+    init(_ body: HTTPBody) {
+        self.body = body
+    }
+
+    func next(timeout: Duration?) async throws -> ArraySlice<UInt8>? {
+        if iterator == nil {
+            iterator = body.makeAsyncIterator()
+        }
+        guard let timeout else {
+            return try await iterator?.next()
         }
 
-        func next() async throws -> ArraySlice<UInt8>? {
-            try await base.next()
+        // The read is not cancelled on timeout, that would end the iterator and make `drain` impossible.
+        let read = Task { try await self.iterator?.next() }
+        pendingRead = read
+        let (results, continuation) = AsyncThrowingStream<ArraySlice<UInt8>?, Error>.makeStream()
+        Task {
+            do {
+                continuation.yield(try await read.value)
+            } catch {
+                continuation.finish(throwing: error)
+            }
         }
+        let timer = Task {
+            try await Task.sleep(for: timeout)
+            continuation.finish(throwing: RequestBodyTimeoutError())
+        }
+        defer { timer.cancel() }
+
+        for try await chunk in results {
+            pendingRead = nil
+            return chunk
+        }
+        throw CancellationError()
+    }
+
+    func drain() async {
+        // Vapor discards a body that was never read by itself.
+        guard iterator != nil else { return }
+        do {
+            if let pendingRead, try await pendingRead.value == nil { return }
+            while try await iterator?.next() != nil {}
+        } catch {}
     }
 }
