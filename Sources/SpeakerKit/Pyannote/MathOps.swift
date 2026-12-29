@@ -167,4 +167,17 @@ enum MathOps {
             }
         }
     }
+
+    // MARK: - Signal Operations
+
+    /// Fills `samples[validCount...]` by mirroring `samples[..<validCount]` back and forth
+    /// (reversed, forward, reversed, ...), so the padding's spectral statistics stay close to the real samples'.
+    static func mirrorPadTail(_ samples: UnsafeMutableBufferPointer<Float>, validCount: Int) {
+        guard validCount > 0, validCount < samples.count else { return }
+        let period = 2 * validCount
+        for index in validCount..<samples.count {
+            let phase = index % period
+            samples[index] = phase < validCount ? samples[phase] : samples[period - 1 - phase]
+        }
+    }
 }

@@ -162,4 +162,22 @@ final class SpeakerEmbedderContextTests: XCTestCase {
         let ctx = try makeContext(windowsCount: 41, secondsPerWindow: 10.0, waveformLength: 5.0)
         XCTAssertFalse(ctx.bounded(windowIdx: 1))
     }
+
+    // MARK: - SpeakerSegmenterOutput.waveformSampleCount
+
+    func testWaveformSampleCountRecoversRealSampleCount() throws {
+        let sampleRate: Float = 16_000
+        for count in [1, 15_999, 16_000, 212_345, 336_000, 479_999, 480_000] {
+            let output = SpeakerSegmenterOutput(
+                features: try MLDictionaryFeatureProvider(dictionary: [:]),
+                chunkIndex: 0,
+                audioChunk: try MLMultiArray(shape: [480_000], dataType: .float32),
+                chunkStride: 21,
+                waveformLength: Float(count) / sampleRate,
+                modelSampleRate: 0,
+                audioSampleRate: sampleRate
+            )
+            XCTAssertEqual(output.waveformSampleCount, count)
+        }
+    }
 }

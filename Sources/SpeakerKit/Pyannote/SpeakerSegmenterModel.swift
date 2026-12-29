@@ -296,6 +296,11 @@ public class SpeakerSegmenterOutput: MLFeatureProvider, CustomDebugStringConvert
         return slidingWindowWaveform.shape[2].floatValue / audioSampleRate
     }
 
+    /// Number of real (non-padding) samples at the start of `audioChunk`.
+    var waveformSampleCount: Int {
+        min(Int((waveformLength * audioSampleRate).rounded()), audioChunk.count)
+    }
+
     public init(features: MLFeatureProvider, chunkIndex: Int, audioChunk: MLMultiArray, chunkStride: Int, waveformLength: Float, modelSampleRate: Float, audioSampleRate: Float) {
         self.provider = features
         self.chunkIndex = chunkIndex

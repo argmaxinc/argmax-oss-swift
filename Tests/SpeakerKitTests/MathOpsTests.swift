@@ -312,6 +312,37 @@ final class MathOpsTests: XCTestCase {
         XCTAssertLessThanOrEqual(cosineResult, 2.0)
     }
 
+    // MARK: - Signal Operations
+
+    private func mirrorPadded(_ samples: [Float], validCount: Int) -> [Float] {
+        var samples = samples
+        samples.withUnsafeMutableBufferPointer { MathOps.mirrorPadTail($0, validCount: validCount) }
+        return samples
+    }
+
+    func testMirrorPadTailAlternatesReversedAndForwardCopies() {
+        let padded = mirrorPadded([1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0], validCount: 3)
+        XCTAssertEqual(padded, [1, 2, 3, 3, 2, 1, 1, 2, 3, 3, 2])
+    }
+
+    func testMirrorPadTailRepeatsSingleSample() {
+        XCTAssertEqual(mirrorPadded([5, 0, 0, 0], validCount: 1), [5, 5, 5, 5])
+    }
+
+    func testMirrorPadTailLeavesBufferWithoutPaddingOrRealSamplesUnchanged() {
+        XCTAssertEqual(mirrorPadded([1, 2, 3], validCount: 3), [1, 2, 3])
+        XCTAssertEqual(mirrorPadded([0, 0, 0], validCount: 0), [0, 0, 0])
+    }
+
+    func testMirrorPadTailFillsShortChunkWithRealSamplesOnly() {
+        let real: [Float] = (1...1_000).map(Float.init)
+        let padded = mirrorPadded(real + [Float](repeating: 0, count: 47_000), validCount: real.count)
+        XCTAssertEqual(Array(padded.prefix(real.count)), real)
+        XCTAssertFalse(padded.contains(0), "Padding should contain only mirrored real samples")
+        XCTAssertEqual(Array(padded[1_000..<2_000]), real.reversed())
+        XCTAssertEqual(Array(padded[2_000..<3_000]), real)
+    }
+
     // MARK: - Performance Tests
 
     func testPerformanceMatrixMultiply() {
