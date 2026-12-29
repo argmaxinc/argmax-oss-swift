@@ -78,6 +78,7 @@ open class TranscribeTask {
         // These accumulate across windows
         var allSegments: [TranscriptionSegment] = []
         var allTokens: [Int] = []
+        var windowLanguages: [(language: String, segments: [TranscriptionSegment])] = []
 
         let startDecoderInit = CFAbsoluteTimeGetCurrent()
         var decoderInputs = try textDecoder.prepareDecoderInputs(withPrompt: [tokenizer.specialTokens.startOfTranscriptToken])
@@ -276,6 +277,7 @@ open class TranscribeTask {
 
                 // add them to the `allSegments` list
                 allSegments.append(contentsOf: processedSegments)
+                windowLanguages.append((decodingResult.language, processedSegments))
                 let allCurrentTokens = processedSegments.flatMap { $0.tokens }
                 allTokens.append(contentsOf: allCurrentTokens)
 
@@ -299,7 +301,8 @@ open class TranscribeTask {
         let transcriptionResult = finalizeTranscriptionResult(
             tokens: allTokens,
             segments: allSegments,
-            language: detectedLanguage,
+            // Without any speech, use the language detected in the last window
+            language: TranscriptionUtilities.dominantLanguage(in: windowLanguages) ?? detectedLanguage,
             timings: timings
         )
         return transcriptionResult

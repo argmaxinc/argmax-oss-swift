@@ -91,7 +91,8 @@ public struct TranscriptionUtilities {
         return updatedSegment
     }
 
-    /// Merges multiple transcription results into a single result
+    /// Merges multiple transcription results into a single result.
+    /// The language is the one with the most speech across the results.
     /// - Parameters:
     ///   - results: Array of transcription results to merge
     ///   - confirmedWords: Optional array of confirmed word timings to use instead of merging text
@@ -123,7 +124,9 @@ public struct TranscriptionUtilities {
             }
         }
 
-        let language = validResults.first?.language ?? Constants.defaultLanguageCode
+        let language = dominantLanguage(in: validResults.map { ($0.language, $0.segments) })
+            ?? validResults.first?.language
+            ?? Constants.defaultLanguageCode
 
         // Calculate the earliest start and latest end times
         let earliestPipelineStart = validResults.map { $0.timings.pipelineStart }.min() ?? 0
@@ -178,5 +181,18 @@ public struct TranscriptionUtilities {
             timings: mergedTimings
         )
     }
-}
 
+    // MARK: Internal
+
+    /// Finds the language with the longest total segment duration
+    /// - Parameter parts: The language and segments of each decoded window or transcription result
+    /// - Returns: The language with the most speech, the earliest one if tied, or nil if there is no speech
+    static func dominantLanguage(in parts: [(language: String, segments: [TranscriptionSegment])]) -> String? {
+        var durations = [String: Float]()
+        for part in parts {
+            durations[part.language, default: 0] += part.segments.reduce(0) { $0 + max(0, $1.duration) }
+        }
+        guard let longest = durations.values.max(), longest > 0 else { return nil }
+        return parts.first { durations[$0.language] == longest }?.language
+    }
+}

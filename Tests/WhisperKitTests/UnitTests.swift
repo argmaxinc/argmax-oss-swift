@@ -2618,6 +2618,69 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(withGap.segments.map(\.id), [0, 1, 2, 3])
     }
 
+    func testMergeTranscriptionResultsLanguage() {
+        func result(_ language: String, seconds: Float?) -> TranscriptionResult {
+            TranscriptionResult(
+                text: "",
+                segments: seconds.map { [TranscriptionSegment(start: 0, end: $0)] } ?? [],
+                language: language,
+                timings: TranscriptionTimings()
+            )
+        }
+
+        let testCases: [(results: [TranscriptionResult?], expected: String)] = [
+            ([result("en", seconds: 24), result("sv", seconds: 30), result("sv", seconds: 30)], "sv"),
+            // Total duration decides, not the longest result or the number of results
+            ([result("en", seconds: 25), result("sv", seconds: 15), result("sv", seconds: 15)], "sv"),
+            ([result("sv", seconds: 30), result("en", seconds: 5), result("en", seconds: 5)], "sv"),
+            // Results without segments have no speech
+            ([result("en", seconds: nil), nil, result("sv", seconds: 5)], "sv"),
+            // The first language wins a tie, and is used if there is no speech at all
+            ([result("sv", seconds: 10), result("en", seconds: 10)], "sv"),
+            ([result("sv", seconds: nil), result("en", seconds: nil)], "sv"),
+            ([], Constants.defaultLanguageCode),
+        ]
+
+        for (index, testCase) in testCases.enumerated() {
+            let merged = TranscriptionUtilities.mergeTranscriptionResults(testCase.results)
+            XCTAssertEqual(merged.language, testCase.expected, "Unexpected language for test case \(index)")
+        }
+    }
+
+    func testTranscribeTaskResultLanguage() async throws {
+        let testCases: [(windows: [StubTextDecoder.Window], expected: String)] = [
+            // A silent window does not decide the language
+            ([.speech("sv", seconds: 30), .silence("en"), .silence("en")], "sv"),
+            ([.silence("en"), .speech("sv", seconds: 5)], "sv"),
+            // The language with the most speech is used, wherever it is in the audio
+            ([.speech("en", seconds: 24), .speech("sv", seconds: 30), .speech("sv", seconds: 30)], "sv"),
+            ([.speech("sv", seconds: 30), .speech("sv", seconds: 30), .speech("en", seconds: 24)], "sv"),
+            // Without any speech, the language of the last window is used
+            ([.silence("sv"), .silence("en")], "en"),
+        ]
+
+        for (index, testCase) in testCases.enumerated() {
+            let decoder = StubTextDecoder(windows: testCase.windows)
+            let tokenizer = CustomTokenizer(specialTokenBegin: 1000)
+            decoder.tokenizer = tokenizer
+            let task = TranscribeTask(
+                currentTimings: TranscriptionTimings(),
+                progress: nil,
+                audioEncoder: StubAudioEncoder(),
+                featureExtractor: StubFeatureExtractor(),
+                segmentSeeker: SegmentSeeker(),
+                textDecoder: decoder,
+                tokenizer: tokenizer
+            )
+
+            let audio = [Float](repeating: 0, count: testCase.windows.count * Constants.defaultWindowSamples)
+            let result = try await task.run(audioArray: audio, decodeOptions: DecodingOptions(detectLanguage: true))
+
+            XCTAssertEqual(decoder.decodedWindowCount, testCase.windows.count, "Unexpected window count for test case \(index)")
+            XCTAssertEqual(result.language, testCase.expected, "Unexpected language for test case \(index)")
+        }
+    }
+
     func testDeviceName() {
         let deviceName = WhisperKit.deviceName()
         XCTAssertFalse(deviceName.isEmpty, "Device name should not be empty")

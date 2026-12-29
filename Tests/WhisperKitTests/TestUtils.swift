@@ -542,3 +542,104 @@ final class MockTextDecoder: TextDecoder {
         return (decoder, inputs, sampler, encoderOutput, options)
     }
 }
+
+// MARK: - TranscribeTask Stubs
+
+struct StubFeatureExtractor: FeatureExtracting {
+    var melCount: Int? { 80 }
+    var windowSamples: Int? { Constants.defaultWindowSamples }
+
+    func logMelSpectrogram(fromAudio inputAudio: any AudioProcessorOutputType) async throws -> (any FeatureExtractorOutputType)? {
+        try MLMultiArray(shape: [1], dataType: .float16)
+    }
+}
+
+struct StubAudioEncoder: AudioEncoding {
+    var embedSize: Int? { 2 }
+
+    func encodeFeatures(_ features: any FeatureExtractorOutputType) async throws -> (any AudioEncoderOutputType)? {
+        try MLMultiArray(shape: [1], dataType: .float16)
+    }
+}
+
+/// `TextDecoding` stub that returns one scripted result per window, so `TranscribeTask` can be tested without a model.
+final class StubTextDecoder: TextDecoding {
+    struct Window {
+        let language: String
+        /// Seconds of speech from the start of the window, or nil if the window is silent
+        let speechSeconds: Float?
+
+        static func speech(_ language: String, seconds: Float) -> Window {
+            Window(language: language, speechSeconds: seconds)
+        }
+
+        static func silence(_ language: String) -> Window {
+            Window(language: language, speechSeconds: nil)
+        }
+    }
+
+    private let windows: [Window]
+    private(set) var decodedWindowCount = 0
+
+    var tokenizer: WhisperTokenizer?
+    var isModelMultilingual = true
+    var supportsWordTimestamps: Bool { false }
+    var logitsSize: Int? { nil }
+    var logitsFilters: [any LogitsFiltering]?
+    var kvCacheEmbedDim: Int? { 2 }
+    var kvCacheMaxSequenceLength: Int? { Constants.maxTokenContext }
+    var windowSize: Int? { 1500 }
+    var embedSize: Int? { 2 }
+
+    init(windows: [Window]) {
+        self.windows = windows
+    }
+
+    func predictLogits(_ inputs: any TextDecoderInputType) async throws -> TextDecoderOutputType? {
+        nil
+    }
+
+    func detectLanguage(
+        from encoderOutput: any AudioEncoderOutputType,
+        using decoderInputs: any DecodingInputsType,
+        sampler tokenSampler: TokenSampling,
+        options: DecodingOptions,
+        temperature: FloatType
+    ) async throws -> DecodingResult {
+        var result = DecodingResult.emptyResults
+        result.language = try currentWindow().language
+        return result
+    }
+
+    func decodeText(
+        from encoderOutput: any AudioEncoderOutputType,
+        using decoderInputs: any DecodingInputsType,
+        sampler tokenSampler: TokenSampling,
+        options decoderOptions: DecodingOptions,
+        callback: TranscriptionCallback?
+    ) async throws -> DecodingResult {
+        let window = try currentWindow()
+        decodedWindowCount += 1
+
+        var result = DecodingResult.emptyResults
+        // As in `TextDecoder`, the language in the options is the language of the window
+        result.language = decoderOptions.language ?? Constants.defaultLanguageCode
+        if let speechSeconds = window.speechSeconds, let timeTokenBegin = tokenizer?.specialTokens.timeTokenBegin {
+            // One content token, then the timestamp that ends the segment
+            result.tokens = [0, timeTokenBegin + Int((speechSeconds / WhisperKit.secondsPerTimeToken).rounded())]
+            result.tokenLogProbs = result.tokens.map { [$0: 0] }
+        } else {
+            // Above `noSpeechThreshold` and below `logProbThreshold`, so the window is skipped as silent
+            result.noSpeechProb = 1
+            result.avgLogProb = -2
+        }
+        return result
+    }
+
+    private func currentWindow() throws -> Window {
+        guard decodedWindowCount < windows.count else {
+            throw WhisperError.decodingFailed("StubTextDecoder has no window \(decodedWindowCount)")
+        }
+        return windows[decodedWindowCount]
+    }
+}
