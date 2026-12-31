@@ -235,22 +235,16 @@ public extension TextDecoding {
             keySlice.withUnsafeBytes { keySlicePointer in
                 valueTensor.withUnsafeMutableBytes { valueTensorPointer, valueTargetStrides in
                     valueSlice.withUnsafeBytes { valueSlicePointer in
-                        // Hoist base addresses out of the parallel loop so they're
-                        // computed once. Each iteration writes to a disjoint slice
-                        // (offsets computed from j), so concurrent access is safe
-                        // even though the pointer types aren't Sendable.
                         guard
-                            let keyDestBaseAddress = keyTensorPointer.baseAddress,
-                            let keySrcBaseAddress = keySlicePointer.baseAddress,
-                            let valDestBaseAddress = valueTensorPointer.baseAddress,
-                            let valSrcBaseAddress = valueSlicePointer.baseAddress
+                            let keyDestBase = keyTensorPointer.baseAddress,
+                            let keySrcBase = keySlicePointer.baseAddress,
+                            let valDestBase = valueTensorPointer.baseAddress,
+                            let valSrcBase = valueSlicePointer.baseAddress
                         else { return }
-                        nonisolated(unsafe) let keyDestBase = keyDestBaseAddress
-                        nonisolated(unsafe) let keySrcBase = keySrcBaseAddress
-                        nonisolated(unsafe) let valDestBase = valDestBaseAddress
-                        nonisolated(unsafe) let valSrcBase = valSrcBaseAddress
                         // Assuming batch size is always 1
-                        DispatchQueue.concurrentPerform(iterations: tensorShape[1]) { j in
+                        // A plain loop on purpose: each iteration copies a few bytes, so
+                        // `concurrentPerform` was slower here and used much more CPU.
+                        for j in 0..<tensorShape[1] {
                             // Slice size is 3 for prefill and 1 for decode loops
                             for k in 0..<sliceShape[3] {
                                 // Equivalent to:
