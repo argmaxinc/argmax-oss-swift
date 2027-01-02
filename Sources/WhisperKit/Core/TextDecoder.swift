@@ -308,7 +308,6 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
     public var tokenizer: WhisperTokenizer?
     public var isModelMultilingual: Bool = false
     public var logitsFilters: [any LogitsFiltering]? = []
-    private let earlyStopActor = EarlyStopActor()
     /// Runs up to four predictions at once by default on macOS, and two elsewhere.
     /// Core ML keeps an internal queue that lowers the QoS to default when this limit is exceeded, which can
     /// cause timeouts. `predictionQueue` keeps predictions within the limit to prevent priority inversion.
@@ -570,6 +569,24 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
         sampler tokenSampler: TokenSampling,
         options: DecodingOptions,
         callback: TranscriptionCallback? = nil
+    ) async throws -> DecodingResult {
+        try await decodeText(
+            from: encoderOutput,
+            using: decoderInputs,
+            sampler: tokenSampler,
+            options: options,
+            callback: callback,
+            earlyStopActor: EarlyStopActor()
+        )
+    }
+
+    func decodeText(
+        from encoderOutput: any AudioEncoderOutputType,
+        using decoderInputs: any DecodingInputsType,
+        sampler tokenSampler: TokenSampling,
+        options: DecodingOptions,
+        callback: TranscriptionCallback? = nil,
+        earlyStopActor: EarlyStopActor
     ) async throws -> DecodingResult {
         guard let tokenizer else {
             // Tokenizer required for decoding
